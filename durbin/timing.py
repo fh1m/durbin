@@ -1,0 +1,57 @@
+"""Edges to exposures.
+
+The strobe receivers invert: the camera's strobe going high (exposure start)
+is a falling edge at the controller, and exposure end is the rising edge.
+"""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Exposure:
+    start_us: int
+    width_us: int
+
+
+def trigger_rises(edges):
+    return [e.time_us for e in edges if e.channel == 'T' and e.high]
+
+
+def exposures(edges, channel, max_width_us=50_000):
+    """Each complete exposure on one strobe input, in order.
+
+    A start with no end inside max_width_us is dropped, never guessed.
+    """
+    found, start = [], None
+    for edge in edges:
+        if edge.channel != channel:
+            continue
+        if not edge.high:
+            start = edge.time_us
+        elif start is not None:
+            if 0 < edge.time_us - start <= max_width_us:
+                found.append(Exposure(start, edge.time_us - start))
+            start = None
+    return found
+
+
+def trigger_to_exposure(triggers, shots, window_us=8_000):
+    """Delay from each trigger to the exposure it caused; None where none followed."""
+    delays, index = [], 0
+    for trigger in triggers:
+        while index < len(shots) and shots[index].start_us < trigger:
+            index += 1
+        hit = index < len(shots) and shots[index].start_us - trigger <= window_us
+        delays.append(shots[index].start_us - trigger if hit else None)
+    return delays
+
+
+def stereo_skew(left, right, window_us=4_000):
+    """Right minus left exposure start, for each left exposure with a right partner."""
+    skews, index = [], 0
+    for shot in left:
+        while index < len(right) - 1 and abs(right[index + 1].start_us - shot.start_us) < abs(
+                right[index].start_us - shot.start_us):
+            index += 1
+        if right and abs(right[index].start_us - shot.start_us) <= window_us:
+            skews.append(right[index].start_us - shot.start_us)
+    return skews

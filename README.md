@@ -1,0 +1,60 @@
+# Durbin
+
+A hardware-triggered stereo-inertial camera head: two global-shutter cameras exposed by one
+electrical pulse, both exposures timestamped at the sensor, and an inertial unit on the same
+clock. It stands alone, like a ZED or a VersaVIS, and is also the forward eyes of the Mongla
+vehicle.
+
+**State, 2026-12-09.** Synchronised capture **runs today** on the bench. Inertial samples,
+calibration, depth and odometry are **not working yet**. Nothing has been in water.
+
+| part | what |
+|---|---|
+| cameras | 2 x DECXIN 2M-2159V2 (onsemi AR0234, global shutter, USB 2.0 UVC), trigger and strobe pins at 1.8 V |
+| controller | Seeed XIAO ESP32-S3: one trigger output, loopback and two strobe captures at 80 MHz |
+| inertial | BNO08x on I2C with interrupt (SPI wired, unused) |
+| host | anything with V4L2 and a serial port; measured on a Raspberry Pi 5 |
+
+## What is measured
+
+On the vehicle computer, 1280x720 MJPG, exposure asked 600 us (`tools/trigger_check.py`):
+
+| trigger period | triggers | exposures, each camera | USB frames, each | exposure | trigger to exposure | right minus left |
+|---|---|---|---|---|---|---|
+| 33 333 us (30 Hz) | 152 | 152 | 152 | 604 us | 1 276 us | 0 us |
+| 8 328 us (120.08 Hz) | 598 | 598 | 598 | 603 to 604 us | 1 276 to 1 347 us | -1 to 0 us |
+
+These are electrical timings. Which JPEG belongs to which exposure is not yet proved
+optically. [`docs/findings.md`](docs/findings.md) has every finding with its standing.
+
+## Layout
+
+```
+firmware/durbin_firmware/   the controller (Arduino, ESP32-S3)
+durbin/protocol.py          the serial lines, parsed and checksummed
+durbin/timing.py            edges to exposures, delays and stereo skew
+tools/trigger_check.py      run the trigger against real cameras and grade it
+tests/                      hardware-free
+docs/findings.md            what is known, and how well
+docs/prior-work.md          the prototype this replaces, and what to reuse from it
+```
+
+## Run
+
+```sh
+python3 -m pytest -q tests
+tools/trigger_check.py --left /dev/video2 --right /dev/video0 --period-us 8328
+```
+
+The host needs only Python 3.10 or newer and `pyserial`, plus `v4l2-ctl` for the check tool.
+
+## Wiring (revision 2.1)
+
+| net | pin | parts |
+|---|---|---|
+| trigger out | GPIO4 | 4.8 k in series, 10 k to ground at each camera: 1.68 V at camera pin 3 |
+| trigger loopback | GPIO7 | from GPIO4 through 100 ohm |
+| strobe, each camera | GPIO1, GPIO2 | camera pin 4 through 4.8 k to a 2N2222 base (10 k to ground); collector pulled to 3.3 V by 10 k. Inverting: exposure start is the falling edge |
+| inertial | GPIO5 SCL, GPIO6 SDA, GPIO44 interrupt | GPIO3, GPIO43, GPIO8, GPIO9 wired for SPI, reset and wake |
+
+**Warning:** the camera pins are 1.8 V logic. Never drive them from 3.3 V directly.

@@ -1,0 +1,596 @@
+#include <Arduino.h>
+#include <Adafruit_BNO08x.h>
+#include <Wire.h>
+#include <driver/mcpwm_cap.h>
+#include <driver/mcpwm_sync.h>
+#include <esp_timer.h>
+#include <freertos/queue.h>
+#include <inttypes.h>
+
+constexpr int TriggerPin = 4;
+constexpr int LoopbackPin = 7;
+constexpr int LeftStrobePin = 1;
+constexpr int RightStrobePin = 2;
+constexpr int ImuInterruptPin = 44;
+constexpr int SdaPin = 6;
+constexpr int SclPin = 5;
+constexpr uint8_t ImuAddress = 0x4b;
+constexpr unsigned ImuPeriodUs = 5000;
+constexpr unsigned ImuIrqCapacity = 32;
+constexpr size_t MaxPulses = 128;
+constexpr unsigned FinalPulseSettleUs = 22000;
+constexpr unsigned AnchorPeriodUs = 33333;
+constexpr unsigned MaxRunPulses = 1000;
+constexpr unsigned RunPeriodUs = 8328;
+constexpr unsigned ScanBlockPulses = 40;
+constexpr unsigned LongScanBlockPulses = 92;
+constexpr unsigned StreamLeaseUs = 750000;
+
+struct Edge {
+  uint32_t ticks;
+  uint64_t serviceUs;
+  char channel;
+  bool high;
+};
+
+static QueueHandle_t edges;
+static mcpwm_cap_timer_handle_t captureTimer;
+static uint32_t captureHz, bootId, messageNumber;
+static uint64_t captureOriginUs, runDoneAfterUs;
+static volatile uint32_t edgeDrops;
+static uint32_t txDrops;
+static unsigned imuStage;
+static rmt_data_t pulses[MaxPulses];
+static rmt_data_t runSymbols[LongScanBlockPulses + 1];
+static bool triggerReady, imuReady, shotActive, sampleClockValid;
+static bool imuResetPending;
+static unsigned streamRequest;
+static unsigned streamPeriodUs;
+static uint32_t streamTxDrops;
+static uint64_t streamLeaseUntil, streamStopRequestedAt, lastTriggerFallUs;
+static bool streamPriming;
+static rmt_data_t streamPulse;
+struct ImuIrq {
+  uint64_t timeUs;
+  uint32_t sequence;
+};
+static ImuIrq imuIrqs[ImuIrqCapacity], packetIrq;
+static unsigned irqRead, irqCount, irqHighWater;
+static uint32_t irqDrops, imuReadErrors, imuAuxDrops;
+static unsigned siPeriodUs = ImuPeriodUs, rawPeriodUs;
+static uint64_t imuReadStartUs, imuReadEndUs;
+static volatile uint32_t imuInterruptNumber;
+static portMUX_TYPE imuInterruptLock = portMUX_INITIALIZER_UNLOCKED;
+static char input[80];
+static size_t inputLength;
+static bool inputOverflow;
+
+uint16_t crc16(const char* data, size_t size) {
+  uint16_t crc = 0xffff;
+  for (size_t i = 0; i < size; ++i) {
+    crc ^= uint16_t(uint8_t(data[i])) << 8;
+    for (int bit = 0; bit < 8; ++bit)
+      crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
+  }
+  return crc;
+}
+
+bool emit(const char* kind, const char* fields, bool deferIfFull = false) {
+  char line[240];
+  int size = snprintf(line, sizeof line, "D1,%" PRIu32 ",%" PRIu32 ",%s,%s",
+                      bootId, uint32_t(messageNumber + 1), kind, fields);
+  if (size <= 0 || size + 6 >= int(sizeof line)) {
+    ++messageNumber;
+    ++txDrops;
+    return false;
+  }
+  size += snprintf(line + size, sizeof line - size, ",%04x\n", unsigned(crc16(line, size)));
+  if (deferIfFull && Serial.availableForWrite() < size)
+    return false;
+  ++messageNumber;
+  if (Serial.availableForWrite() < size || Serial.write(reinterpret_cast<uint8_t*>(line), size) != size) {
+    ++txDrops;
+    return false;
+  }
+  return true;
+}
+
+bool IRAM_ATTR onEdge(mcpwm_cap_channel_handle_t, const mcpwm_capture_event_data_t* data, void* context) {
+  Edge edge{data->cap_value, uint64_t(esp_timer_get_time()),
+            *static_cast<const char*>(context), data->cap_edge == MCPWM_CAP_EDGE_POS};
+  BaseType_t wake = pdFALSE;
+  if (xQueueSendFromISR(edges, &edge, &wake) != pdTRUE)
+    edgeDrops = edgeDrops + 1;
+  return wake == pdTRUE;
+}
+
+void IRAM_ATTR imuInterrupt() {
+  const uint64_t stamp = esp_timer_get_time();
+  portENTER_CRITICAL_ISR(&imuInterruptLock);
+  imuInterruptNumber = imuInterruptNumber + 1;
+  if (irqCount == ImuIrqCapacity) {
+    ++irqDrops;
+    irqRead = irqCount = 0;
+  }
+  imuIrqs[(irqRead + irqCount) % ImuIrqCapacity] = {stamp, imuInterruptNumber};
+  ++irqCount;
+  if (irqCount > irqHighWater)
+    irqHighWater = irqCount;
+  portEXIT_CRITICAL_ISR(&imuInterruptLock);
+}
+
+bool startCaptureClock() {
+  edges = xQueueCreate(256, sizeof(Edge));
+  if (!edges)
+    return false;
+  mcpwm_capture_timer_config_t config{};
+  config.group_id = 0;
+  config.clk_src = MCPWM_CAPTURE_CLK_SRC_DEFAULT;
+  if (mcpwm_new_capture_timer(&config, &captureTimer) != ESP_OK ||
+      mcpwm_capture_timer_get_resolution(captureTimer, &captureHz) != ESP_OK)
+    return false;
+
+  static const int pins[] = {LoopbackPin, LeftStrobePin, RightStrobePin};
+  static const char names[] = {'T', 'L', 'R'};
+  for (size_t i = 0; i < 3; ++i) {
+    mcpwm_capture_channel_config_t channelConfig{};
+    channelConfig.gpio_num = pins[i];
+    channelConfig.prescale = 1;
+    channelConfig.flags.pos_edge = true;
+    channelConfig.flags.neg_edge = true;
+    mcpwm_cap_channel_handle_t channel;
+    mcpwm_capture_event_callbacks_t callbacks{.on_cap = onEdge};
+    if (mcpwm_new_capture_channel(captureTimer, &channelConfig, &channel) != ESP_OK ||
+        mcpwm_capture_channel_register_event_callbacks(channel, &callbacks, const_cast<char*>(&names[i])) != ESP_OK ||
+        mcpwm_capture_channel_enable(channel) != ESP_OK)
+      return false;
+  }
+
+  mcpwm_sync_handle_t sync;
+  mcpwm_soft_sync_config_t sourceConfig{};
+  if (mcpwm_new_soft_sync_src(&sourceConfig, &sync) != ESP_OK)
+    return false;
+  mcpwm_capture_timer_sync_phase_config_t phase{};
+  phase.sync_src = sync;
+  phase.direction = MCPWM_TIMER_DIRECTION_UP;
+  if (mcpwm_capture_timer_set_phase_on_sync(captureTimer, &phase) != ESP_OK ||
+      mcpwm_capture_timer_enable(captureTimer) != ESP_OK ||
+      mcpwm_capture_timer_start(captureTimer) != ESP_OK)
+    return false;
+  const uint64_t before = esp_timer_get_time();
+  if (mcpwm_soft_sync_activate(sync) != ESP_OK)
+    return false;
+  captureOriginUs = (before + esp_timer_get_time()) / 2;
+  return true;
+}
+
+uint64_t edgeTime(const Edge& edge) {
+  // Reconstruct the 32-bit capture wrap using the system clock as a coarse reference.
+  const int64_t elapsedUs = int64_t(edge.serviceUs) - int64_t(captureOriginUs);
+  const int64_t ticksPerUs = captureHz / 1000000;
+  const int64_t expectedTicks = elapsedUs * ticksPerUs;
+  const int32_t correction = int32_t(edge.ticks - uint32_t(expectedTicks));
+  return int64_t(captureOriginUs) + (expectedTicks + correction) / ticksPerUs;
+}
+
+int imuOpen(sh2_Hal_t*);
+void imuClose(sh2_Hal_t*) {}
+uint32_t imuClock(sh2_Hal_t*) { return uint32_t(esp_timer_get_time()); }
+
+int imuWrite(sh2_Hal_t*, uint8_t* data, unsigned size) {
+  if (size > 256)
+    return 0;
+  Wire.beginTransmission(ImuAddress);
+  const auto count = Wire.write(data, size);
+  return Wire.endTransmission() == 0 && count == size ? size : 0;
+}
+
+int imuOpen(sh2_Hal_t* hal) {
+  uint8_t reset[] = {5, 0, 1, 0, 1};
+  for (unsigned attempt = 0; attempt < 5; ++attempt) {
+    if (imuWrite(hal, reset, sizeof reset) == sizeof reset) {
+      imuStage = 2;
+      delay(300);
+      return 0;
+    }
+    delay(30);
+  }
+  return -1;
+}
+
+bool readImuBytes(uint8_t* target, unsigned size) {
+  if (Wire.requestFrom(ImuAddress, size) != size) {
+    while (Wire.available())
+      Wire.read();
+    return false;
+  }
+  for (unsigned i = 0; i < size; ++i)
+    target[i] = Wire.read();
+  return true;
+}
+
+int imuRead(sh2_Hal_t*, uint8_t* data, unsigned capacity, uint32_t* timestamp) {
+  if (digitalRead(ImuInterruptPin) != LOW)
+    return 0;
+  imuReadStartUs = esp_timer_get_time();
+  portENTER_CRITICAL(&imuInterruptLock);
+  sampleClockValid = irqCount != 0;
+  if (sampleClockValid) {
+    // SH-2's I2C transaction responds to the most recent assertion. Edges
+    // observed while servicing the previous transaction are not a FIFO of packets.
+    irqDrops += irqCount - 1;
+    packetIrq = imuIrqs[(irqRead + irqCount - 1) % ImuIrqCapacity];
+    irqRead = irqCount = 0;
+  }
+  portEXIT_CRITICAL(&imuInterruptLock);
+  uint8_t header[4];
+  if (!readImuBytes(header, sizeof header)) {
+    ++imuReadErrors;
+    return 0;
+  }
+  const unsigned size = (unsigned(header[1] & 0x7f) << 8) | header[0];
+  if (size < sizeof header || size > capacity || !readImuBytes(data, size)) {
+    ++imuReadErrors;
+    return 0;
+  }
+  imuReadEndUs = esp_timer_get_time();
+  *timestamp = sampleClockValid ? uint32_t(packetIrq.timeUs) : 0;
+  return size;
+}
+
+bool imuAux(const char* kind, const char* fields) {
+  // Keep auxiliary evidence from consuming the reserve for edge and SI reports.
+  if (Serial.availableForWrite() >= 2048 && emit(kind, fields, true))
+    return true;
+  ++imuAuxDrops;
+  return false;
+}
+
+void imuEvent(void*, sh2_SensorEvent_t* event) {
+  sh2_SensorValue_t value{};
+  if (imuResetPending || !sampleClockValid || sh2_decodeSensorEvent(&value, event) != SH2_OK)
+    return;
+  const uint32_t sampleLow = uint32_t(event->timestamp_uS);
+  const uint64_t now = esp_timer_get_time();
+  const int64_t age = int32_t(uint32_t(now) - sampleLow);
+  if (age < -5000 || age > 100000)
+    return;
+  const uint64_t sampleUs = int64_t(now) - age;
+  // The bundled SH-2 decoder masks off status bits and leaves value.delay unset.
+  const unsigned status = event->report[2];
+  const uint32_t delayUs = (((status & 0xfc) << 6) + event->report[3]) * 100;
+  char fields[200];
+  const char* name;
+  if (value.sensorId == SH2_ACCELEROMETER) {
+    name = "ACCEL";
+    const auto& a = value.un.accelerometer;
+    snprintf(fields, sizeof fields, "ACCEL,%" PRIu64 ",%u,%u,%.8g,%.8g,%.8g",
+             sampleUs, value.sequence, value.status & 3, a.x, a.y, a.z);
+  } else if (value.sensorId == SH2_GYROSCOPE_UNCALIBRATED) {
+    name = "GYRO";
+    const auto& g = value.un.gyroscopeUncal;
+    snprintf(fields, sizeof fields, "GYRO,%" PRIu64 ",%u,%u,%.8g,%.8g,%.8g,%.8g,%.8g,%.8g",
+             sampleUs, value.sequence, value.status & 3, g.x, g.y, g.z, g.biasX, g.biasY, g.biasZ);
+  } else if (value.sensorId == SH2_RAW_ACCELEROMETER || value.sensorId == SH2_RAW_GYROSCOPE) {
+    const bool gyro = value.sensorId == SH2_RAW_GYROSCOPE;
+    const auto& a = value.un.rawAccelerometer;
+    const auto& g = value.un.rawGyroscope;
+    const int x = gyro ? g.x : a.x, y = gyro ? g.y : a.y, z = gyro ? g.z : a.z;
+    const bool rail = abs(x) >= 32767 || abs(y) >= 32767 || abs(z) >= 32767;
+    char temperature[12] = "-";
+    if (gyro)
+      snprintf(temperature, sizeof temperature, "%d", g.temperature);
+    snprintf(fields, sizeof fields, "1,%s,%" PRIu64 ",%" PRIu32 ",%u,%u,%" PRIu32 ",%" PRIu64
+             ",%" PRIu32 ",%" PRIu64 ",%" PRIu64 ",%d,%d,%d,%s,%d",
+             gyro ? "GYRO" : "ACCEL", sampleUs, gyro ? g.timestamp : a.timestamp, value.sequence, status,
+             delayUs, packetIrq.timeUs, packetIrq.sequence, imuReadStartUs, imuReadEndUs, x, y, z,
+             temperature, rail);
+    imuAux("IMURAW", fields);
+    return;
+  } else {
+    return;
+  }
+  emit("IMU", fields);
+  if (rawPeriodUs) {
+    snprintf(fields, sizeof fields, "1,%s,%" PRIu64 ",%u,%u,%" PRIu32 ",%" PRIu64 ",%" PRIu32 ",%" PRIu64
+             ",%" PRIu64, name, sampleUs, value.sequence, status, delayUs,
+             packetIrq.timeUs, packetIrq.sequence, imuReadStartUs, imuReadEndUs);
+    imuAux("IMUT", fields);
+  }
+}
+
+void imuAsync(void*, sh2_AsyncEvent_t* event) {
+  if (event->eventId == SH2_RESET)
+    imuResetPending = true;
+}
+
+bool configureImuReports() {
+  sh2_SensorConfig_t config{};
+  config.reportInterval_us = siPeriodUs;
+  if (sh2_setSensorConfig(SH2_ACCELEROMETER, &config) != SH2_OK ||
+      sh2_setSensorConfig(SH2_GYROSCOPE_UNCALIBRATED, &config) != SH2_OK)
+    return false;
+  config.reportInterval_us = rawPeriodUs;
+  return sh2_setSensorConfig(SH2_RAW_ACCELEROMETER, &config) == SH2_OK &&
+         sh2_setSensorConfig(SH2_RAW_GYROSCOPE, &config) == SH2_OK &&
+         sh2_setSensorCallback(imuEvent, nullptr) == SH2_OK;
+}
+
+bool startImu() {
+  pinMode(ImuInterruptPin, INPUT_PULLUP);
+  attachInterrupt(ImuInterruptPin, imuInterrupt, FALLING);
+  Wire.setBufferSize(512);
+  if (!Wire.begin(SdaPin, SclPin, 400000))
+    return false;
+  Wire.setTimeOut(10);
+  imuStage = 1;
+  static sh2_Hal_t hal{imuOpen, imuClose, imuRead, imuWrite, imuClock};
+  if (sh2_open(&hal, imuAsync, nullptr) != SH2_OK)
+    return false;
+  imuStage = 3;
+  sh2_ProductIds_t ids{};
+  if (sh2_getProdIds(&ids) != SH2_OK)
+    return false;
+  imuStage = 4;
+  const bool ok = configureImuReports();
+  if (ok)
+    imuStage = 5;
+  imuResetPending = false;
+  return ok;
+}
+
+void command() {
+  if (strcmp(input, "STATUS") == 0) {
+    char fields[100];
+    snprintf(fields, sizeof fields, "%d,%d,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%u,%" PRIu32 ",%d,%u,1,1,1",
+             triggerReady, imuReady, captureHz, uint32_t(edgeDrops), txDrops, imuStage,
+             uint32_t(imuInterruptNumber), digitalRead(ImuInterruptPin), LongScanBlockPulses);
+    emit("STATUS", fields);
+    return;
+  }
+
+  unsigned request, count, period, high;
+  int parsed = 0;
+  if (strcmp(input, "MANIFEST") == 0) {
+    char fields[156];
+    portENTER_CRITICAL(&imuInterruptLock);
+    const unsigned highWater = irqHighWater, missed = irqDrops;
+    portEXIT_CRITICAL(&imuInterruptLock);
+    snprintf(fields, sizeof fields, "1,1.1.0,RMT+MCPWM+IMURAW+IMUT,%u,%u,%u,%u,%u,%u",
+             siPeriodUs, rawPeriodUs, highWater, missed, imuReadErrors, imuAuxDrops);
+    emit("MANIFEST", fields);
+    return;
+  }
+  if (sscanf(input, "IMUCFG %u %u%n", &period, &count, &parsed) == 2 && input[parsed] == '\0') {
+    if (shotActive || !imuReady || period < 5000 || period > 50000 ||
+        (count && (count < 10000 || count > 100000))) {
+      emit("IMUCFG", "rejected");
+      return;
+    }
+    const unsigned oldSi = siPeriodUs, oldRaw = rawPeriodUs;
+    siPeriodUs = period;
+    rawPeriodUs = count;
+    if (!configureImuReports()) {
+      siPeriodUs = oldSi;
+      rawPeriodUs = oldRaw;
+      imuReady = configureImuReports();
+      emit("IMUCFG", "failed");
+      return;
+    }
+    sh2_SensorConfig_t accel{}, gyro{}, accelRaw{}, gyroRaw{};
+    const bool verified = sh2_getSensorConfig(SH2_ACCELEROMETER, &accel) == SH2_OK &&
+                          sh2_getSensorConfig(SH2_GYROSCOPE_UNCALIBRATED, &gyro) == SH2_OK &&
+                          sh2_getSensorConfig(SH2_RAW_ACCELEROMETER, &accelRaw) == SH2_OK &&
+                          sh2_getSensorConfig(SH2_RAW_GYROSCOPE, &gyroRaw) == SH2_OK &&
+                          accel.reportInterval_us && gyro.reportInterval_us &&
+                          ((!count && !accelRaw.reportInterval_us && !gyroRaw.reportInterval_us) ||
+                           (count && accelRaw.reportInterval_us && gyroRaw.reportInterval_us));
+    char fields[96];
+    snprintf(fields, sizeof fields, "%s,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32,
+             verified ? "readback" : "observe", accel.reportInterval_us, gyro.reportInterval_us,
+             accelRaw.reportInterval_us, gyroRaw.reportInterval_us);
+    emit("IMUCFG", fields);
+    emit("EVENT", "imu_reset");
+    return;
+  }
+  if (sscanf(input, "KEEP %u%n", &request, &parsed) == 1 && input[parsed] == '\0') {
+    if (streamLeaseUntil && streamRequest == request && !streamStopRequestedAt)
+      streamLeaseUntil = esp_timer_get_time() + StreamLeaseUs;
+    return;
+  }
+  parsed = 0;
+  if (sscanf(input, "STOP %u%n", &request, &parsed) == 1 && input[parsed] == '\0') {
+    if (streamLeaseUntil && streamRequest == request && !streamStopRequestedAt)
+      streamStopRequestedAt = esp_timer_get_time();
+    return;
+  }
+  parsed = 0;
+  if (sscanf(input, "STREAM %u %u %u%n", &request, &period, &high, &parsed) == 3 &&
+      input[parsed] == '\0') {
+    if (!triggerReady || shotActive || !rmtTransmitCompleted(TriggerPin) || edgeDrops ||
+        (period != RunPeriodUs && period != AnchorPeriodUs) || high < 3000 || high > 5000) {
+      emit("ERROR", "stream_unavailable");
+      return;
+    }
+    for (unsigned index = 0; index < 2; ++index) {
+      pulses[index] = {};
+      pulses[index].level0 = 1;
+      pulses[index].duration0 = high;
+      pulses[index].duration1 = AnchorPeriodUs-high;
+    }
+    streamPulse = {};
+    streamPulse.level0 = 1;
+    streamPulse.duration0 = high;
+    streamPulse.duration1 = period-high;
+    if (!rmtWriteAsync(TriggerPin, pulses, 2)) {
+      emit("ERROR", "rmt_write");
+      return;
+    }
+    shotActive = streamPriming = true;
+    streamRequest = request;
+    streamPeriodUs = period;
+    streamTxDrops = txDrops;
+    streamStopRequestedAt = 0;
+    lastTriggerFallUs = 0;
+    streamLeaseUntil = esp_timer_get_time() + StreamLeaseUs;
+    char fields[64];
+    snprintf(fields, sizeof fields, "%u,0,%u,%u", request, period, high);
+    emit("ACK", fields);
+    return;
+  }
+  parsed = 0;
+  if (sscanf(input, "CLOCK %u%n", &request, &parsed) == 1 && input[parsed] == '\0') {
+    const uint64_t sample = esp_timer_get_time();
+    char fields[64];
+    snprintf(fields, sizeof fields, "%u,%" PRIu64, request, sample);
+    emit("CLOCK", fields);
+    return;
+  }
+  parsed = 0;
+  const bool longScan = strncmp(input, "SCAN2 ", 6) == 0;
+  const bool scan = longScan || strncmp(input, "SCAN ", 5) == 0;
+  const bool repeated = scan || strncmp(input, "RUN ", 4) == 0;
+  const bool anchored = strncmp(input, "TRAIN ", 6) == 0;
+  const char* format = longScan ? "SCAN2 %u %u %u %u%n" : scan ? "SCAN %u %u %u %u%n" :
+                       repeated ? "RUN %u %u %u %u%n" :
+                       anchored ? "TRAIN %u %u %u %u%n" : "PULSE %u %u %u %u%n";
+  const unsigned symbols = longScan ? LongScanBlockPulses : scan ? ScanBlockPulses : 1;
+  if (sscanf(input, format, &request, &count, &period, &high, &parsed) != 4 ||
+      input[parsed] != '\0' || count < (anchored ? 6u : 1u) || count > (repeated ? MaxRunPulses / symbols : MaxPulses) ||
+      high < 3000 || high > 5000 || period < 8200 || period > 35000 ||
+      high + 1000 > period || period - high > 32767 ||
+      (repeated ? (period != RunPeriodUs || count < 2) : uint64_t(count) * period > 1500000)) {
+    emit("ERROR", "invalid_command");
+    return;
+  }
+
+  if (!triggerReady || shotActive || !rmtTransmitCompleted(TriggerPin) || edgeDrops != 0) {
+    emit("ERROR", "trigger_unavailable");
+    return;
+  }
+  if (repeated) {
+    // A bounded hardware loop emits every period without firmware refills.
+    // The final zero symbol ends each loop iteration without extending it.
+    for (unsigned index = 0; index < symbols; ++index) {
+      const unsigned interval = scan && index < 2 ? AnchorPeriodUs : period;
+      runSymbols[index] = {};
+      runSymbols[index].level0 = 1;
+      runSymbols[index].duration0 = high;
+      runSymbols[index].duration1 = interval - high;
+    }
+    runSymbols[symbols] = {};
+    if (!rmtWriteRepeated(TriggerPin, runSymbols, symbols + 1, count)) {
+      emit("ERROR", "rmt_write");
+      return;
+    }
+    // The Arduino wrapper reports looping transfers as complete immediately.
+    // Hold the active guard through the absolute hardware run duration.
+    const unsigned loopDuration = symbols * period + (scan ? 2 * (AnchorPeriodUs - period) : 0);
+    runDoneAfterUs = esp_timer_get_time() + uint64_t(count) * loopDuration + FinalPulseSettleUs;
+    shotActive = true;
+    char fields[100];
+    snprintf(fields, sizeof fields, "%u,%u,%u,%u", request, count, period, high);
+    emit("ACK", fields);
+    return;
+  }
+
+  for (unsigned i = 0; i < count; ++i) {
+    // Two separated pulses on each side let the host identify the fast
+    // section from the frame sequence even when USB timestamps run late.
+    const unsigned interval = anchored && (i < 2 || i >= count - 3) ? AnchorPeriodUs : period;
+    pulses[i].level0 = 1;
+    pulses[i].duration0 = high;
+    pulses[i].level1 = 0;
+    pulses[i].duration1 = interval - high;
+  }
+  // Preserve every pulse width and rising-to-rising interval. After the last
+  // rise, keep a margin beyond the host's 8 ms strobe delay and 10 ms exposure
+  // limits. RMT holds the pin low at completion and the host still drains USB.
+  if (anchored || period > FinalPulseSettleUs)
+    pulses[count - 1].duration1 = FinalPulseSettleUs - high;
+  char fields[100];
+  snprintf(fields, sizeof fields, "%u,%u,%u,%u", request, count, period, high);
+  if (!rmtWriteAsync(TriggerPin, pulses, count)) {
+    emit("ERROR", "rmt_write");
+    return;
+  }
+  shotActive = true;
+  emit("ACK", fields);
+}
+
+void setup() {
+  pinMode(TriggerPin, OUTPUT);
+  digitalWrite(TriggerPin, LOW);
+  Serial.setTxBufferSize(8192);
+  Serial.setTxTimeoutMs(0);
+  Serial.begin(115200);
+  bootId = esp_random();
+  triggerReady = startCaptureClock() && rmtInit(TriggerPin, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_2, 1000000) &&
+                 rmtSetEOT(TriggerPin, 0);
+  imuReady = startImu();
+}
+
+void loop() {
+  for (unsigned budget = 0; Serial.available() && budget < 64; ++budget) {
+    const char byte = Serial.read();
+    if (byte == '\n') {
+      if (!inputOverflow) {
+        input[inputLength] = '\0';
+        command();
+      }
+      inputLength = 0;
+      inputOverflow = false;
+    } else if (byte != '\r') {
+      if (inputLength < sizeof input - 1)
+        input[inputLength++] = byte;
+      else
+        inputOverflow = true;
+    }
+  }
+
+  Edge edge;
+  for (unsigned budget = 0; edges && budget < 24 && xQueueReceive(edges, &edge, 0) == pdTRUE; ++budget) {
+    if (edge.channel == 'T' && !edge.high)
+      lastTriggerFallUs = edge.serviceUs;
+    char fields[80];
+    snprintf(fields, sizeof fields, "%c,%d,%" PRIu64 ",%" PRIu32,
+             edge.channel, edge.high, edgeTime(edge), edge.ticks);
+    emit("EDGE", fields);
+  }
+  const uint64_t now = esp_timer_get_time();
+  if (streamLeaseUntil) {
+    if (!streamStopRequestedAt && (now >= streamLeaseUntil || edgeDrops || txDrops != streamTxDrops))
+      streamStopRequestedAt = now;
+    if (streamPriming && rmtTransmitCompleted(TriggerPin)) {
+      streamPriming = false;
+      if (streamStopRequestedAt || !rmtWriteLooping(TriggerPin, &streamPulse, 1)) {
+        if (!streamStopRequestedAt)
+          emit("ERROR", "rmt_write");
+        streamLeaseUntil = 0;
+        runDoneAfterUs = now + FinalPulseSettleUs;
+      }
+    } else if (!streamPriming && streamStopRequestedAt &&
+               ((lastTriggerFallUs && now-lastTriggerFallUs < 2000 && !digitalRead(LoopbackPin)) ||
+                now-streamStopRequestedAt > 2*streamPeriodUs)) {
+      if (!rmtWriteLooping(TriggerPin, nullptr, 0))
+        emit("ERROR", "rmt_stop");
+      streamLeaseUntil = 0;
+      runDoneAfterUs = now + FinalPulseSettleUs;
+    }
+  }
+  // Keep a completed shot active until its marker can follow all queued edges.
+  if (shotActive && !streamLeaseUntil && (runDoneAfterUs ? now >= runDoneAfterUs : rmtTransmitCompleted(TriggerPin)) &&
+      uxQueueMessagesWaiting(edges) == 0 && emit("DONE", "pulse_train", true)) {
+    shotActive = false;
+    runDoneAfterUs = 0;
+  }
+  if (imuReady) {
+    for (unsigned budget = 0; budget < 4 && !imuResetPending && digitalRead(ImuInterruptPin) == LOW; ++budget)
+      sh2_service();
+    if (imuResetPending && emit("EVENT", "imu_reset", true)) {
+      imuResetPending = false;
+      imuReady = configureImuReports();
+    }
+  }
+  delay(1);
+}

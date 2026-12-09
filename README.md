@@ -5,8 +5,8 @@ electrical pulse, both exposures timestamped at the sensor, and an inertial unit
 clock. It stands alone, like a ZED or a VersaVIS, and is also the forward eyes of the Mongla
 vehicle.
 
-**State, 2026-12-09.** Synchronised capture **runs today** on the bench. Inertial samples,
-calibration, depth and odometry are **not working yet**. Nothing has been in water.
+**State, 2026-12-09.** Synchronised capture and inertial samples **run today** on the bench.
+Frame identity, calibration, depth and odometry are **not done yet**. Nothing has been in water.
 
 | part | what |
 |---|---|
@@ -35,6 +35,7 @@ firmware/imu_probe/         bench probe: which bus the inertial unit answers on 
 durbin/protocol.py          the serial lines, parsed and checksummed
 durbin/timing.py            edges to exposures, delays and stereo skew
 tools/trigger_check.py      run the trigger against real cameras and grade it
+tools/imu_check.py          restart the controller N times and grade the inertial rates
 tests/                      hardware-free
 docs/findings.md            what is known, and how well
 docs/prior-work.md          the prototype this replaces, and what to reuse from it
@@ -43,7 +44,9 @@ docs/prior-work.md          the prototype this replaces, and what to reuse from 
 ## Run
 
 ```sh
+arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3:USBMode=hwcdc firmware/durbin_firmware
 python3 -m pytest -q tests
+tools/imu_check.py
 tools/trigger_check.py --left /dev/video2 --right /dev/video0 --period-us 8328
 ```
 
@@ -56,6 +59,6 @@ The host needs only Python 3.10 or newer and `pyserial`, plus `v4l2-ctl` for the
 | trigger out | GPIO4 | 4.8 k in series, 10 k to ground at each camera: 1.68 V at camera pin 3 |
 | trigger loopback | GPIO7 | from GPIO4 through 100 ohm |
 | strobe, each camera | GPIO1, GPIO2 | camera pin 4 through 4.8 k to a 2N2222 base (10 k to ground); collector pulled to 3.3 V by 10 k. Inverting: exposure start is the falling edge |
-| inertial | GPIO5 SCL, GPIO6 SDA, GPIO44 interrupt | GPIO3, GPIO43, GPIO8, GPIO9 wired for SPI, reset and wake |
+| inertial | GPIO5 SCL, GPIO6 SDA, GPIO44 interrupt, GPIO8 reset | GPIO3 held high; GPIO43 and GPIO9 are wired but unused: the unit is strapped for I2C |
 
 **Warning:** the camera pins are 1.8 V logic. Never drive them from 3.3 V directly.

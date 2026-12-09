@@ -3,7 +3,8 @@
 
   trigger_window.py gap [exposures]      two pulses a chosen gap apart, 8 200 to 10 320 us in 20 us
                                          steps: when does the second exposure start?
-  trigger_window.py run SECONDS PERIOD   a long stream: delay from trigger to exposure over time,
+  trigger_window.py run SECONDS PERIOD [SLOW [FAST]]   a long stream; SLOW of every 64 pulses are 1 us longer,
+                                         and with FAST the firmware switches between the two to hold the delay: delay from trigger to exposure over time,
                                          missed exposures, re-timing jumps, and suspect pairs
 
 Cameras are taken from DURBIN_LEFT and DURBIN_RIGHT. A bench experiment that prints what it
@@ -41,7 +42,8 @@ if mode=='gap':
     for exp in map(int,sys.argv[2].split(',')):
         for d in cams: c(d,'-c','sharpness=%d'%exp)
         edges(b'PULSE 2 5 33333 3200\n',0.6); out=[]
-        for n,g in enumerate(range(8200,10321,20),3):
+        lo,hi,step=(list(map(int,sys.argv[3:6]))+[8200,10320,20][len(sys.argv[3:6]):])
+        for n,g in enumerate(range(lo,hi+1,step),3):
             ed,_=edges(b'PULSE %d 2 %d 3200\n'%(n,g),0.33); tr=trigger_rises(ed)
             res=[]
             for ch in 'LR':
@@ -51,15 +53,17 @@ if mode=='gap':
         print('exposure',exp,'| gap: second exposure delay after its trigger, L (R shown where different)')
         print(' '.join('%d:%s%s'%(g,a,'' if a==b else '/'+b) for g,a,b in out))
 else:
-    for d in cams: c(d,'-c','sharpness=600')
-    secs=float(sys.argv[2]); period=int(sys.argv[3])
-    l.write(b'STREAM 9 %d 3200\n'%period); data=b''; t0=k=time.monotonic()
+    for d in cams: c(d,'-c','sharpness=%d'%int(os.environ.get('DURBIN_EXPOSURE','600')))
+    secs=float(sys.argv[2]); period=int(sys.argv[3]); extra=' '.join(sys.argv[4:6])
+    l.write(('STREAM 9 %d 3200 %s'%(period,extra)).strip().encode()+b'\n'); data=b''; t0=k=time.monotonic()
     while time.monotonic()-t0<secs:
         data+=l.read(16384); n=time.monotonic()
         if n-k>.25: l.write(b'KEEP 9\n'); k=n
     l.write(b'STOP 9\n'); time.sleep(.5); data+=l.read(1<<20)
     r=[x for x in map(parse_line,data.split(b'\n')) if x]; ed=[e for e in map(edge_of,r) if e]
     tr=trigger_rises(ed); print('period',period,'triggers',len(tr),'lost messages',lost_messages(r[5:]))
+    gaps=[b-a for a,b in zip(tr,tr[1:])]; print('trigger interval min',min(gaps),'max',max(gaps))
+    locks=[x.fields for x in r if x.kind=='EVENT' and x.fields[:1]==('lock',)]; print('lock switches',len(locks),locks[:8])
     for ch in 'LR':
         sh=exposures(ed,ch); starts=[s.start_us for s in sh]; dl=[]; miss=0
         for t in tr:

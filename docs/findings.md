@@ -37,8 +37,8 @@ from the last pulse it accepted:
 | the next pulse arrives | what the camera does |
 |---|---|
 | up to 9 580 us later | **kept running.** The exposure starts 9 604 us after the accepted pulse (1 276 + its own 8 328 us frame), whenever this pulse arrived. Measured at every 20 us from 8 200 to 9 580 |
-| 9 600 to 10 020 us later, at 600 us exposure | **dropped.** No exposure, no strobe. At 2 000 us exposure the window runs past 10 320 us |
-| 10 040 us or later, at 600 us exposure | **slaved.** The exposure starts 1 276 us after this pulse, every time |
+| from 9 600 us until the exposure time plus 9 420 us | **dropped.** No exposure, no strobe. With an exposure of 5 900 us or more the camera's own second frame falls inside this window, and then the exposure starts 17 932 us after the accepted pulse (1 276 + two frames) instead |
+| the exposure time plus 9 440 us, or later | **slaved.** The exposure starts 1 276 us after this pulse, every time. Shortest slaved gap measured: 10 040 us at 600 us exposure, 11 420 at 2 000, 13 420 at 4 000, 15 300 at 5 900, 17 400 at 8 000 (100 us steps for the last) |
 
 What follows from it:
 
@@ -52,21 +52,53 @@ What follows from it:
 | From 10 050 us up (99.5 Hz and slower, at 600 us exposure) the delay is 1 276 us on every pulse and nothing re-times: 5 401 of 5 401 at 11 111 us and 3 581 of 3 581 at 16 667 us, one minute each, right minus left 0 us on every pair | measured here, firmware 1.3.0 |
 | The prototype had 10 050 us giving half the exposures and 8 340 giving 104 of 120 | not reproduced as stated: here 10 000 us gives half and 10 050 all; 8 340 gave 107 |
 
-**Use.** For work that needs the exposure where it was commanded, trigger at 90 Hz or slower
-and keep the period at least 9 450 us plus the exposure. At 120 Hz every exposure is still
-timestamped by its strobe, so nothing is lost, but drop the pairs `suspect_pairs` names.
+**The rate limit depends on the exposure.** The camera takes a trigger again about 8 164 us
+after its exposure ends, so the shortest period that is slaved is the exposure plus 9 440 us
+(`durbin.timing.min_slaved_period_us`):
+
+| exposure | shortest slaved period | highest slaved rate |
+|---|---|---|
+| 600 us | 10 040 us | 99.6 Hz |
+| 1 670 us | 11 110 us | 90 Hz |
+| 2 000 us | 11 440 us | 87 Hz |
+| 4 000 us | 13 440 us | 74 Hz |
+| 6 000 us | 15 440 us | 65 Hz |
+| 8 000 us | 17 440 us | 57 Hz |
+
+Checked with steady trains, 30 s each: at 4 000 us exposure a 13 500 us period gave 2 223 of
+2 223 exposures at 1 276 us and a 13 300 us period 1 129 of 2 256; at 2 000 us exposure
+11 500 us gave 2 609 of 2 609 and 11 111 us (90 Hz) gave 1 350 of 2 698. So 90 Hz holds only
+up to 1 670 us of exposure. The exposure a pool needs has not been measured.
+
+**120 Hz, locked.** The camera's own frame is about 8 328.10 us: with the period set to
+8 328 + k/64 us (firmware 1.4.0 makes k of every 64 pulses 1 us longer) the delay moved by
++12.4, +1.1, -0.8, -2.7 and -4.5 us a second at k = 0, 6, 7, 8, 9. Firmware 1.6.0 holds the
+delay between 1 150 and 1 400 us by switching between k = 4 and k = 10, rewriting the pulse
+pattern in place so no pulse is late.
+
+| finding | standing |
+|---|---|
+| 12 minutes at 120 Hz with the lock: 86 456 of 86 456 exposures on each camera, 15 switches, delay 1 149 to 1 401 us, no re-timing, no short exposure, right minus left within 1 us on every pair. The unlocked run of the same length had 6 re-timings | measured here, 600 us exposure |
+| Switching by restarting the pulse train instead left a 36 ms hole and a dropped exposure | measured here; not used |
+| The lock at exposures other than 600 us, and over hours | not measured |
+
+**Use.** Keep the trigger period at or above the exposure plus 9 440 us and every exposure is
+where it was commanded, 1 276 us after its pulse. At 120 Hz use the lock (`STREAM req 8328
+high 4 10`): the exposure is then within 130 us of 1 275 us after its pulse, and its strobe
+still timestamps it exactly.
 
 ## Controller
 
 | finding | standing |
 |---|---|
-| Firmware 1.3.0 streams at any period from 8 200 to 35 000 us (1.2.0 and before: 8 328 or 33 333 only). Firmware 1.1.0 answers MANIFEST and CLOCK; capture clock 80 MHz; no message lost in 5 s at 120 Hz with the host reading | measured here 2026-12-09 |
+| Firmware 1.6.0 (on the controller now) adds the fractional period and the delay lock described under Trigger regimes. Firmware 1.3.0 streams at any period from 8 200 to 35 000 us (1.2.0 and before: 8 328 or 33 333 only). Firmware 1.1.0 answers MANIFEST and CLOCK; capture clock 80 MHz; no message lost in 5 s at 120 Hz with the host reading | measured here 2026-12-09 |
 | Strobe input L is the camera on the vehicle's "forward" port | measured here 2026-12-09. The prototype saw the opposite on another host: the mapping follows the ports, so identify it at start-up |
 | With firmware 1.1.0 the inertial unit was silent: configured (stage 5) with no samples, then stage 3 after each of five controller reboots | measured here 2026-12-09 |
 | **Cause: firmware 1.1.0 never resets the unit.** Pulsing its reset line low for 20 ms and releasing it wakes it in 100 ms, and its first I2C packet is the 276-byte advertisement: **97 of 97** resets | measured here 2026-12-09, `firmware/imu_probe` |
 | **SPI cannot be selected on this board.** The unit answered on I2C at 0x4b with the mode pin driven low, driven high, floating and pulled down, and never on SPI: 0 of 97. It is strapped for I2C in hardware (PS1 and PS0 low); GPIO9 does not move PS0. SPI needs both straps tied high on the breakout | measured here 2026-12-09, `firmware/imu_probe` |
 | Reset must be released, not driven high: an earlier probe that drove it high, with the address pin also driven, never saw the unit wake. Which of the two mattered is not isolated | measured here 2026-12-09 |
 | **Firmware 1.2.0 resets the unit by its reset line at start-up: 10 of 10 controller restarts gave samples**, the first 215 ms after boot, accelerometer 263 Hz and gyro 205 to 206 Hz, no message lost | measured here 2026-12-09, `tools/imu_check.py` |
+| Ten minutes with the trigger at 90 Hz: 153 684 accelerometer samples (256.1 Hz) and 120 090 gyro samples (200.2 Hz), no break in either sequence number, no controller message lost. The longest gap between samples was 10.0 ms, about two periods | measured here 2026-12-09, `tools/imu_check.py --soak 600` |
 | With the inertial unit streaming, the trigger at 120.08 Hz still gives 599 of 599 exposures and USB frames per camera and loses no controller message (about 1 200 lines a second) | measured here 2026-12-09, `tools/trigger_check.py` |
 | A controller that nobody reads drops its own lines: 2.5 s unread cost about 880 messages. A host must read continuously or count loss only from its own request | measured here 2026-12-09 |
 | At rest the accelerometer reads about -9.8 m/s2 on its Y axis: the unit's Y points up as mounted on the bench | measured here 2026-12-09. Axes against the cameras are not measured |

@@ -74,6 +74,15 @@ constexpr int64_t LockLowUs = 1150, LockHighUs = 1400;
 static unsigned streamHigh, streamExtra, lockSlow, lockFast;
 static bool lockEnabled;
 static uint64_t lastTriggerRiseTime;
+// MARK: one pulse of the running loop made an anchor period for a single pass, so a camera
+// that must lock again (it left the bus, or lost a frame among its first) finds one
+// unique gap without the stream stopping. A stopped stream restarts both sensors and
+// costs the other camera its frames (findings.md). The loop's phase is known from the
+// trigger's own rises: rises 0 and 1 are the anchors, rise n is loop pulse (n - 2) % 64.
+constexpr unsigned MarkAheadPulses = 4;
+static uint32_t streamRises;
+static int markIndex = -1;
+static uint64_t markSentAt;
 static int64_t lastDelayUs = -1;
 // The looping pattern lives in the pulse generator's own memory, 48 words a block.
 // The lock rewrites single words of it in place, so the train never stops: handing
@@ -431,7 +440,7 @@ void command() {
     portENTER_CRITICAL(&imuInterruptLock);
     const unsigned highWater = irqHighWater, missed = irqDrops;
     portEXIT_CRITICAL(&imuInterruptLock);
-    snprintf(fields, sizeof fields, "1,1.7.0,RMT+MCPWM+IMURAW+IMUT+WDT,%u,%u,%u,%u,%u,%u",
+    snprintf(fields, sizeof fields, "1,1.8.0,RMT+MCPWM+IMURAW+IMUT+WDT+MARK,%u,%u,%u,%u,%u,%u",
              siPeriodUs, rawPeriodUs, highWater, missed, imuReadErrors, imuAuxDrops);
     emit("MANIFEST", fields);
     return;
@@ -471,6 +480,20 @@ void command() {
   if (sscanf(input, "KEEP %u%n", &request, &parsed) == 1 && input[parsed] == '\0') {
     if (streamLeaseUntil && streamRequest == request && !streamStopRequestedAt)
       streamLeaseUntil = esp_timer_get_time() + StreamLeaseUs;
+    return;
+  }
+  parsed = 0;
+  if (sscanf(input, "MARK %u%n", &request, &parsed) == 1 && input[parsed] == '\0') {
+    if (!streamLeaseUntil || streamRequest != request || streamStopRequestedAt || streamPriming ||
+        markIndex >= 0 || streamRises < 2 || (!lockMemory && !findStreamMemory())) {
+      emit("ERROR", "mark_unavailable");
+      return;
+    }
+    markIndex = (streamRises - 2 + MarkAheadPulses) % StreamLoop;
+    rmt_data_t longer = streamPulse[markIndex];
+    longer.duration1 = AnchorPeriodUs - streamHigh;
+    lockMemory[markIndex] = longer.val;
+    markSentAt = esp_timer_get_time();
     return;
   }
   parsed = 0;
@@ -516,6 +539,9 @@ void command() {
     streamEndPending = false;
     streamStopRequestedAt = 0;
     lastTriggerFallUs = 0;
+    lastTriggerRiseTime = 0;
+    streamRises = 0;
+    markIndex = -1;
     streamLeaseUntil = esp_timer_get_time() + StreamLeaseUs;
     char fields[64];
     snprintf(fields, sizeof fields, "%u,0,%u,%u", request, period, high);
@@ -640,8 +666,18 @@ void loop() {
   for (unsigned budget = 0; edges && budget < 24 && xQueueReceive(edges, &edge, 0) == pdTRUE; ++budget) {
     if (edge.channel == 'T' && !edge.high)
       lastTriggerFallUs = edge.serviceUs;
-    if (edge.channel == 'T' && edge.high)
-      lastTriggerRiseTime = edgeTime(edge);
+    if (edge.channel == 'T' && edge.high) {
+      const uint64_t rise = edgeTime(edge);
+      if (markIndex >= 0 && lastTriggerRiseTime && rise - lastTriggerRiseTime > (AnchorPeriodUs + streamPeriodUs) / 2) {
+        lockMemory[markIndex] = streamPulse[markIndex].val;
+        markIndex = -1;
+        char fields[48];
+        snprintf(fields, sizeof fields, "mark,%u,%" PRIu64, streamRequest, rise);
+        emit("EVENT", fields);
+      }
+      lastTriggerRiseTime = rise;
+      ++streamRises;
+    }
     else if (edge.channel == 'L' && !edge.high && lastTriggerRiseTime &&
              edgeTime(edge) - lastTriggerRiseTime < streamPeriodUs)
       lastDelayUs = edgeTime(edge) - lastTriggerRiseTime;
@@ -671,7 +707,13 @@ void loop() {
         streamLeaseUntil = 0;
         runDoneAfterUs = now + FinalPulseSettleUs;
       }
-    } else if (!streamPriming && !streamStopRequestedAt && lockEnabled && lastDelayUs >= 0) {
+    } else if (!streamPriming && !streamStopRequestedAt && markIndex >= 0 &&
+               esp_timer_get_time() - markSentAt > 2ULL * StreamLoop * streamPeriodUs) {
+      // The marked pulse should have passed within one loop; restore it rather than leave it.
+      lockMemory[markIndex] = streamPulse[markIndex].val;
+      markIndex = -1;
+      emit("ERROR", "mark_lost");
+    } else if (!streamPriming && !streamStopRequestedAt && markIndex < 0 && lockEnabled && lastDelayUs >= 0) {
       // A longer period lets the delay fall; a shorter one lets it climb.
       const unsigned wanted = lastDelayUs > LockHighUs ? lockFast : lastDelayUs < LockLowUs ? lockSlow : streamExtra;
       if (wanted != streamExtra) {

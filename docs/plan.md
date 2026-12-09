@@ -79,9 +79,10 @@ after a day of handling, without a recalibration.
 3. Report distance with its standard deviation from the disparity spread and Z²·σd/(f·B);
    refuse a box with too few matches, a disparity below the bar, or a health number out of
    bounds. A refusal says which.
-4. Dense depth is a second witness, not the first: OpenCV SGBM at reduced resolution on the
-   Pi; StereoNet on the Hailo is reported near 10 fps by its users (lead); the
-   FoundationStereo family is the accuracy reference offline, too heavy for the vehicle.
+4. Dense depth is the second layer (decision 3 below), measured, not assumed: OpenCV SGBM at
+   reduced resolution on the Pi against StereoNet on the Hailo, which its users report near
+   10 fps (lead). The FoundationStereo family is the accuracy reference offline; its
+   distilled real-time variant is a candidate to compile for the Hailo.
    Underwater stereo networks (UWStereo, StereoAdapter-2) are trained on synthetic water:
    leads to test on our footage, not to ship on trust.
 
@@ -143,14 +144,24 @@ and what owning it would give.
 
    The Hailo measured 99 Hz alone on Mongla's model, so two cameras at 120 Hz each were
    never possible. Nothing above asks for it.
-3. **Distance per detection, from sparse matching on the CPU.**
-   - Rectify only the box's rows.
-   - Search along the epipolar band (census or NCC).
-   - Take the median disparity; its spread is the noise.
+3. **Depth everywhere, in three layers, each within its own budget.** Mongla must know how
+   far anything it sees is: a detection, a point it picks, or the scene around it.
+   - *On demand, any pixel or box, every frame.* Rectify only the rows asked about and
+     match along the epipolar band (census, then sub-pixel). A box costs a few thousand
+     pixels, so there is no limit on how many are asked for. This answers detections and
+     any point a mission names.
+   - *Dense, at a lower rate.* A full disparity map, on whichever engine measures best on
+     the Pi: SGBM on the CPU at reduced resolution, or a stereo network on the Hailo
+     time-shared with the detector. The detector keeps its rate first; dense depth takes
+     what is left. Both are measured on our own frames before one is chosen.
+   - *Remembered.* Every dense map is placed by Durbin's own motion into a local 3D map
+     around the vehicle. A surface seen once has a distance even when the current frame
+     cannot match it: blank water, glare, or out of view. This is what lets Mongla
+     "see everything", not just the current frame.
+   - *Refraction-aware rectification, so all three work underwater.* The flat port is
+     modelled (Pinax) and folded into the rectification maps. The matchers then see the
+     geometry they expect, at no extra cost per frame.
 
-   That is a few thousand pixels, not a dense map. A dense network on the Hailo is reported
-   near 10 fps (lead) and would take the detector's time. It stays offline, as the accuracy
-   reference.
 4. **Two independent distances for every known prop.** Stereo gives one. The box height
    against the prop's known size, through the calibrated focal length, gives the other.
    - When they agree, the distance is trusted.
@@ -177,7 +188,6 @@ and what owning it would give.
 
 ## What not to build
 
-- A dense stereo network on the vehicle by default.
 - Image preprocessing. It was measured in 17 configurations and never helped.
 - ROS image transport at the capture rate.
 - The BNO08x's own fusion as an input.
@@ -188,8 +198,9 @@ and what owning it would give.
 1. Land live sync and the stereo pairer (this branch). Then measure on the Pi: the CPU cost
    of decoding both MJPEG streams, and the controller-to-Pi clock fit.
 2. Phase 2 calibration with the health number, and the rigid bracket.
-3. Distance per detection, with the known-size cross-check (decisions 3 and 4) and its
-   pool bar.
+3. Depth on demand for any box or pixel, with the known-size cross-check (decisions 3
+   and 4) and its pool bar. Then dense depth: SGBM against a Hailo stereo network on our
+   frames, then the local 3D map.
 4. A CSI AR0234 pair on the bench: raw, embedded rows, sensor trigger. Compare it against
    the DECXIN pair on matching noise and CPU before switching.
 5. VIO on the Pi (Basalt against OpenVINS, measured), then into `mongla_localization` (m0e).

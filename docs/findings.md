@@ -153,3 +153,15 @@ Before 1.7.0, one lost edge latched the controller: every later `STREAM` was ref
 - Any stereo calibration that holds: the prototype's residual was 2 to 8 px vertical.
 - Camera-to-inertial rotation, offset and time offset.
 - Anything through a housing window, or in water.
+
+## The camera bridge
+
+| finding | standing |
+|---|---|
+| The DECXIN camera's USB bridge is a Sunplus chip, USB 1bcf:2cd1, firmware revision 0235, UVC 1.00 on USB 2. It offers MJPEG up to 1920 x 1200 at 90 fps and uncompressed YUYV at lower rates | read from its descriptors, 2026-12-09 |
+| Its vendor extension unit is unit 4 (GUID 63610682-5070-49ab-b8cc-b38558c4c58d, 25 controls). The selectors have the shapes of the protocol fwupd's sunplus-camera plugin uses for its sibling 1bcf:2ced: 2 bridge register address, 3 register value, 9/10/11/12 flash download, 14 flash read address, 22 a 64-byte flash read | probed read-only (GET_INFO, GET_LEN, GET_CUR), 2026-12-09 |
+| The bridge's flash is 512 KiB (reads wrap there), read out of both cameras through selectors 14 and 22 only. The flash write selectors were never touched. Both copies are kept outside any repository. The two differ in 4 bytes, all inside a saved-settings record at 0x2C100 (hue 30, saturation 66, sharpness 1000, gamma 100, gain 180, exposure 39) | measured, 2026-12-09 |
+| The code begins `02 3C F1`, an 8051 long jump: the bridge runs an 8051 core | read, inferred from the opcode |
+| The AR0234's set-up lives in the flash as 5-byte records: an op byte (00 write, FE wait in ms), then a 16-bit register and a 16-bit value. Five tables were found, including a full 1920 x 1200 window (x end 1927, y end 1207, line length 612). The records write 0x301A (reset and streaming) and 0x3064 (the sensor's embedded-data control: 0x1882, then 0x1982) | decoded, 2026-12-09 |
+| Changing a control (hue, sharpness) does not rewrite that settings record, so setting the exposure every run does not wear the flash | measured, 2026-12-09 |
+| Reading the bridge's registers 0x2000 to 0x2FFF before and after an exposure change showed only a counter moving; the sensor's I2C path is not visible there while the stream is off | measured, 2026-12-09; next: the 8051 code |

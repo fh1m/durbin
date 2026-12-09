@@ -58,3 +58,13 @@ def test_arrivals_that_jitter_around_a_start_keep_one_exposure_each():
     arrivals = [s + d for s, d in zip(starts, [2, -1, 3, 0, -2, 1, 4, -1, 2, 0])]
     assert nearest_in_time(starts, arrivals, 33) == list(range(10))
     assert latest_before(starts, arrivals) != list(range(10))   # the plain match is what breaks
+
+
+def test_a_few_stray_values_do_not_move_the_levels():
+    """Kutum, 120 Hz: a handful of 800 us exposures at the start, then 3 000
+    and 5 000 us alternating. The stray ones dragged the middle below 3 000
+    and the series read as one level."""
+    from durbin.identity import steps, two_levels
+    series = [800] * 4 + ([2900] * 120 + [4900] * 120) * 3
+    assert two_levels(series)
+    assert steps(series) == [124 + 120 * k for k in range(5)]

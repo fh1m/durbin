@@ -1,3 +1,4 @@
+#include "esp_system.h"
 #include <Arduino.h>
 #include <Adafruit_BNO08x.h>
 #include <Wire.h>
@@ -397,9 +398,12 @@ bool startImu() {
 void command() {
   if (strcmp(input, "STATUS") == 0) {
     char fields[100];
-    snprintf(fields, sizeof fields, "%d,%d,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%u,%" PRIu32 ",%d,%u,1,1,1",
+    // The last field is why this boot happened (esp_reset_reason): a host that
+    // sees the boot identifier change reads here whether the controller crashed.
+    snprintf(fields, sizeof fields, "%d,%d,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%u,%" PRIu32 ",%d,%u,1,1,1,%d",
              triggerReady, imuReady, captureHz, uint32_t(edgeDrops), txDrops, imuStage,
-             uint32_t(imuInterruptNumber), digitalRead(ImuInterruptPin), LongScanBlockPulses);
+             uint32_t(imuInterruptNumber), digitalRead(ImuInterruptPin), LongScanBlockPulses,
+             int(esp_reset_reason()));
     emit("STATUS", fields);
     return;
   }
@@ -411,7 +415,7 @@ void command() {
     portENTER_CRITICAL(&imuInterruptLock);
     const unsigned highWater = irqHighWater, missed = irqDrops;
     portEXIT_CRITICAL(&imuInterruptLock);
-    snprintf(fields, sizeof fields, "1,1.6.0,RMT+MCPWM+IMURAW+IMUT,%u,%u,%u,%u,%u,%u",
+    snprintf(fields, sizeof fields, "1,1.6.1,RMT+MCPWM+IMURAW+IMUT,%u,%u,%u,%u,%u,%u",
              siPeriodUs, rawPeriodUs, highWater, missed, imuReadErrors, imuAuxDrops);
     emit("MANIFEST", fields);
     return;

@@ -80,12 +80,16 @@ pattern in place so no pulse is late.
 |---|---|
 | 12 minutes at 120 Hz with the lock: 86 456 of 86 456 exposures on each camera, 15 switches, delay 1 149 to 1 401 us, no re-timing, no short exposure, right minus left within 1 us on every pair. The unlocked run of the same length had 6 re-timings | measured here, 600 us exposure |
 | Switching by restarting the pulse train instead left a 36 ms hole and a dropped exposure | measured here; not used |
+| **120 Hz gives a picture for every pulse only up to about 1 800 us of exposure.** At 8 328 us: 597 pictures of 597 pulses at 1 000 us, 596 of 596 at 1 500, 597 of 597 at 1 800, 593 of 598 at 2 100, and from 2 200 us up exactly half (301 of 599 at 2 200 and 2 400, 300 of 597 at 2 700, 299 of 596 at 3 000, 300 of 597 at 5 900) | measured here, 5 s each, pictures counted by `v4l2-ctl` |
+| In that half-rate case the strobe still fires on every pulse, 1 276 us after it and with no drift (14 408 of 14 408 in two minutes at 4 000 us), and each strobe is up to 177 us shorter than asked. **So a strobe is not proof of a picture**: count the pictures | measured here |
+| In the slaved regime every pulse gives a picture of the exposure asked: 434 of 434 at 2 000 us and 11 500 us, 369 of 369 at 4 000 and 13 500, 326 of 326 at 5 900 and 15 400 | measured here, 5 s each |
 | The lock at exposures other than 600 us, and over hours | not measured |
 
 **Use.** Keep the trigger period at or above the exposure plus 9 440 us and every exposure is
 where it was commanded, 1 276 us after its pulse. At 120 Hz use the lock (`STREAM req 8328
 high 4 10`): the exposure is then within 130 us of 1 275 us after its pulse, and its strobe
-still timestamps it exactly.
+still timestamps it exactly. 120 Hz is for exposures up to 1 800 us; above that the cameras
+deliver 60 pictures a second whatever the trigger says.
 
 ## Controller
 
@@ -111,6 +115,8 @@ still timestamps it exactly.
 | A read from the controller's port raised "readiness to read but returned no data", once, during a frame-identity run | seen once 2026-12-09, firmware 1.2.0 |
 | A capture process left behind by a killed tool held both cameras: the next run saw every trigger and exposure and no frames | found and fixed 2026-12-09 (`durbin/cleanup.py`); killing a tool mid-run now leaves none |
 
+- **The controller's USB link to the vehicle computer drops and comes back, and the controller does not restart.** Seen 2026-12-09 with the port held open and idle: after 53 s the kernel logged a disconnect, `Cannot enable. Maybe the USB cable is bad?`, `device not accepting address, error -71` and a port power cycle, then the device again; the boot identifier and the inertial unit's interrupt count carried straight on. Four minutes afterwards without one. A tool reading at that moment fails with a serial error, and a running `STREAM` stops when its lease is not renewed. Cable, connector or port: not determined. `STATUS` now ends with the reset reason (firmware 1.6.1) so a restart can be told from a link drop. The earlier 'no output until reset' may be the same thing.
+
 ## Clock against the host
 
 | finding | standing |
@@ -121,7 +127,7 @@ still timestamps it exactly.
 
 ## Not known
 
-- Frame identity at 120 Hz triggers (proved at 30 Hz, by exposure steps seen in the pictures).
+- Frame identity at 120 Hz triggers (proved at 30 Hz, by exposure steps seen in the pictures). `frame_identity.py --period-us 8328` cannot decide it: the two exposures it steps between must both be under 1 800 us, and the vehicle computer's read times scatter by more than one 8.3 ms period.
 - Any stereo calibration that holds: the prototype's residual was 2 to 8 px vertical.
 - Camera-to-inertial rotation, offset and time offset.
 - Anything through a housing window, or in water.

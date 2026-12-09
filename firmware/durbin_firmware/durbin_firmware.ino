@@ -4,6 +4,7 @@
 #include <Wire.h>
 #include <driver/mcpwm_cap.h>
 #include <driver/mcpwm_sync.h>
+#include <esp_task_wdt.h>
 #include <esp_timer.h>
 #include <freertos/queue.h>
 #include <inttypes.h>
@@ -28,6 +29,12 @@ constexpr unsigned RunPeriodUs = 8328;
 constexpr unsigned ScanBlockPulses = 40;
 constexpr unsigned LongScanBlockPulses = 92;
 constexpr unsigned StreamLeaseUs = 750000;
+// A stream is a looping pulse train in hardware, stopped only by this loop when
+// its lease runs out. A hung loop would trigger the cameras forever, so the loop
+// is watched: one second without a pass resets the chip, which stops the train.
+// No pass is longer than the 10 ms I2C timeout; the 620 ms wait for the inertial
+// unit runs in setup(), before the watch starts.
+constexpr uint32_t LoopWatchdogMs = 1000;
 
 struct Edge {
   uint32_t ticks;
@@ -49,7 +56,9 @@ static bool triggerReady, imuReady, shotActive, sampleClockValid;
 static bool imuResetPending;
 static unsigned streamRequest;
 static unsigned streamPeriodUs;
-static uint32_t streamTxDrops;
+static uint32_t streamTxDrops, streamEdgeDrops;
+static const char* streamEndReason = "stop";
+static bool streamEndPending;   // kept until sent: a full buffer is often why the stream ended
 static uint64_t streamLeaseUntil, streamStopRequestedAt, lastTriggerFallUs;
 static bool streamPriming;
 // One loop of the stream. Some of its pulses are 1 us longer, so the mean period
@@ -396,6 +405,13 @@ bool startImu() {
 }
 
 void command() {
+  // Bench check of the watchdog: stop feeding it, as a hung loop would.
+  if (strcmp(input, "HANG") == 0) {
+    emit("ACK", "hang");
+    Serial.flush();
+    for (;;) {
+    }
+  }
   if (strcmp(input, "STATUS") == 0) {
     char fields[100];
     // The last field is why this boot happened (esp_reset_reason): a host that
@@ -415,7 +431,7 @@ void command() {
     portENTER_CRITICAL(&imuInterruptLock);
     const unsigned highWater = irqHighWater, missed = irqDrops;
     portEXIT_CRITICAL(&imuInterruptLock);
-    snprintf(fields, sizeof fields, "1,1.6.1,RMT+MCPWM+IMURAW+IMUT,%u,%u,%u,%u,%u,%u",
+    snprintf(fields, sizeof fields, "1,1.7.0,RMT+MCPWM+IMURAW+IMUT+WDT,%u,%u,%u,%u,%u,%u",
              siPeriodUs, rawPeriodUs, highWater, missed, imuReadErrors, imuAuxDrops);
     emit("MANIFEST", fields);
     return;
@@ -470,7 +486,7 @@ void command() {
        (lockFast = 0, sscanf(input, "STREAM %u %u %u %u%n", &request, &period, &high, &extra, &parsed) == 4) ||
        (extra = 0, sscanf(input, "STREAM %u %u %u%n", &request, &period, &high, &parsed) == 3)) &&
       input[parsed] == '\0') {
-    if (extra >= StreamLoop || lockFast >= StreamLoop || !triggerReady || shotActive || !rmtTransmitCompleted(TriggerPin) || edgeDrops ||
+    if (extra >= StreamLoop || lockFast >= StreamLoop || !triggerReady || shotActive || !rmtTransmitCompleted(TriggerPin) ||
         period < 8200 || period > 35000 || period - high > 32767 || high < 3000 || high > 5000) {
       emit("ERROR", "stream_unavailable");
       return;
@@ -495,6 +511,9 @@ void command() {
     streamRequest = request;
     streamPeriodUs = period;
     streamTxDrops = txDrops;
+    streamEdgeDrops = edgeDrops;
+    streamEndReason = "stop";
+    streamEndPending = false;
     streamStopRequestedAt = 0;
     lastTriggerFallUs = 0;
     streamLeaseUntil = esp_timer_get_time() + StreamLeaseUs;
@@ -593,6 +612,10 @@ void setup() {
   triggerReady = startCaptureClock() && rmtInit(TriggerPin, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_2, 1000000) &&
                  rmtSetEOT(TriggerPin, 0);
   imuReady = startImu();
+  const esp_task_wdt_config_t watch{LoopWatchdogMs, 0, true};
+  if (esp_task_wdt_reconfigure(&watch) != ESP_OK)
+    esp_task_wdt_init(&watch);
+  enableLoopWDT();
 }
 
 void loop() {
@@ -629,8 +652,17 @@ void loop() {
   }
   const uint64_t now = esp_timer_get_time();
   if (streamLeaseUntil) {
-    if (!streamStopRequestedAt && (now >= streamLeaseUntil || edgeDrops || txDrops != streamTxDrops))
-      streamStopRequestedAt = now;
+    // A stream ends by itself when its lease runs out or its evidence breaks
+    // (an edge or a line lost during it); it says which, so the host can ask
+    // again at once instead of waiting out a silence.
+    if (!streamStopRequestedAt) {
+      streamEndReason = now >= streamLeaseUntil ? "lease" : edgeDrops != streamEdgeDrops ? "edge_drop"
+                      : txDrops != streamTxDrops ? "tx_drop" : nullptr;
+      if (streamEndReason)
+        streamStopRequestedAt = now;
+      else
+        streamEndReason = "stop";
+    }
     if (streamPriming && rmtTransmitCompleted(TriggerPin)) {
       streamPriming = false;
       if (streamStopRequestedAt || !rmtWriteLooping(TriggerPin, streamPulse, StreamLoop)) {
@@ -664,6 +696,14 @@ void loop() {
       streamLeaseUntil = 0;
       runDoneAfterUs = now + FinalPulseSettleUs;
     }
+    if (!streamLeaseUntil)
+      streamEndPending = true;
+  }
+  if (streamEndPending) {
+    char fields[48];
+    snprintf(fields, sizeof fields, "stream_end,%u,%s", streamRequest, streamEndReason);
+    if (emit("EVENT", fields, true))
+      streamEndPending = false;
   }
   // Keep a completed shot active until its marker can follow all queued edges.
   if (shotActive && !streamLeaseUntil && (runDoneAfterUs ? now >= runDoneAfterUs : rmtTransmitCompleted(TriggerPin)) &&

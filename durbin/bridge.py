@@ -14,10 +14,12 @@ sent, and a write to the sensor's one-time-programmable registers is refused.
 Sensor writes are volatile: the bridge reloads its set-up at the next stream start.
 The sensor answers only while its camera streams; idle, every read gives 0xFFFF.
 """
+import bisect
 import ctypes
 import fcntl
 import os
 import struct
+import time
 
 UNIT = 4
 SET_CUR, GET_CUR = 0x01, 0x81
@@ -52,10 +54,20 @@ class Sensor:
         self.fd = os.open(os.path.realpath(video_path), os.O_RDWR) if fd is None else fd
 
     def read(self, register):
+        return self.read_timed(register)[0]
+
+    def read_timed(self, register):
+        """The register, with the host monotonic times (us) around the one transfer that reads it.
+
+        Of the four transfers only GET selector 5 runs the I2C read; the others set its address
+        and fetch the result from the bridge's RAM. A read of 22 ms is placed by these bounds.
+        """
         query(self.fd, SET_CUR, SEL_ADDRESS, struct.pack('<H', register), self._ioctl)
+        start = time.monotonic() * 1e6
         query(self.fd, GET_CUR, SEL_VALUE, bytes(2), self._ioctl)
+        end = time.monotonic() * 1e6
         query(self.fd, SET_CUR, SEL_RAM_POINTER, struct.pack('<I', RESULT_RAM), self._ioctl)
-        return result_word(query(self.fd, GET_CUR, SEL_RAM_WORD, bytes(4), self._ioctl))
+        return result_word(query(self.fd, GET_CUR, SEL_RAM_WORD, bytes(4), self._ioctl)), start, end
 
     def write(self, register, value):
         if register in OTP_REGISTERS:
@@ -83,15 +95,22 @@ def mismatched(left, right, registers=MATCHED):
     return {r: (left.read(r), right.read(r)) for r in registers if left.read(r) != right.read(r)}
 
 
-def exposures_between(first, last):
-    """Exposures a sensor counted between two reads of FRAME_COUNT, or None if it was off.
+def count_delays(value, start_us, end_us, strobes_us):
+    """The delays from a strobe to the counter's step that a read of FRAME_COUNT allows.
 
-    The counter is 16 bits, wrapping every 546 s at 120 Hz: read it more often than that,
-    and compare each step with the strobes sent, which is how a restart shows.
+    The bridge restarts its sensor at every new stream, from 0xFFFF, so a read during a
+    stream counts that stream's exposures; strobes_us are that stream's strobe rises and
+    start_us, end_us bound the read's I2C transfer, all on the controller clock. Having
+    counted e, the sensor's count stepped some delay d after strobe e - 1 and not yet after
+    strobe e. Returns (lowest, highest) d; every read of a sensor must admit one d, which
+    one exposure missed or added moves by a whole period. The counter is 16 bits, wrapping
+    every 546 s at 120 Hz, so e is taken as the one nearest the strobes risen by then.
     """
-    if NO_FRAME in (first, last):
-        return None
-    return (last - first) % 0x10000
+    e = (value + 1) % 0x10000
+    e += 0x10000 * round((bisect.bisect_right(strobes_us, end_us) - e) / 0x10000)
+    lowest = start_us - strobes_us[e] if e < len(strobes_us) else float('-inf')
+    highest = end_us - strobes_us[e - 1] if e >= 1 else float('inf')
+    return lowest, highest
 
 
 RESET_REGISTER = 0x301A

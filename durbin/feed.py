@@ -12,6 +12,7 @@ counted (the sync then names them lost); records from the link are never dropped
 A camera that leaves the bus is reported ('camera', side, 'lost', why) and, given a
 `reopen` factory, brought back with its set-up and reported ('camera', side, 'back').
 """
+import os
 import queue
 import threading
 import time
@@ -46,7 +47,11 @@ class Feed:
             return getattr(self.link, method)(*args)
 
     def take(self, timeout=0.01):
-        """Everything waiting, in arrival order: ('record', r) and ('frame', side, sequence, pts, data)."""
+        """Everything waiting, in arrival order: ('record', r, host_us) and ('frame', side, sequence, pts, data).
+
+        host_us is the host's monotonic clock when the record was read off the link, so a host
+        event can be placed on the controller clock however late the record is taken.
+        """
         out = []
         try:
             out.append(self._queue.get(timeout=timeout))
@@ -69,8 +74,9 @@ class Feed:
         while self._running:
             with self._link_lock:
                 records = self.link.poll()
+            arrived = time.monotonic() * 1e6
             for record in records:
-                self._queue.put(('record', record))
+                self._queue.put(('record', record, arrived))
             if not records:
                 time.sleep(self.idle_s)
 
@@ -136,6 +142,7 @@ class CaptureProcess:
         self.max_frames = max_frames
         self.stats = {name: 0 for name in self.STATS}
         self.realtime = None
+        self._parent = os.getpid()      # taken before the fork: a parent killed at once is still seen
         self._child = context.Process(target=self._run, args=(link, cameras), daemon=True, name='durbin-capture')
         self._child.start()
 
@@ -179,7 +186,6 @@ class CaptureProcess:
             self._child.terminate()
 
     def _run(self, link, cameras):
-        import os
         try:
             os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(CAPTURE_PRIORITY))
             self._out.put(('realtime', True))
@@ -187,18 +193,28 @@ class CaptureProcess:
             self._out.put(('realtime', False))
         feed = Feed(link, cameras, max_frames=10 * self.max_frames, reopen=self._reopen)
         seen, counted = None, {side: [None, 0, 0] for side in self._sides}   # camera, its count, earlier cameras'
+
+        def release():
+            feed.close()
+            for camera in feed.cameras.values():
+                try:
+                    camera.close()
+                except OSError:
+                    pass
+
         while True:
+            # A parent killed outright never sends the closing command. Measured on Kutum: the
+            # orphan went on holding all four video nodes, and the next run could not open them.
+            # Nothing reads its queue now, so it exits without waiting to flush it.
+            if os.getppid() != self._parent:
+                release()
+                os._exit(0)
             try:
                 while True:
                     command = self._commands.get_nowait()
                     if command is None:
-                        feed.close()
+                        release()
                         self._out.put(('stats', {n: getattr(link, n, 0) for n in self.STATS}))
-                        for camera in feed.cameras.values():
-                            try:
-                                camera.close()
-                            except OSError:
-                                pass
                         return
                     feed.command(command[0], *command[1])
             except queue.Empty:

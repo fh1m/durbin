@@ -23,8 +23,13 @@ Sources are listed at the end.
 
 Built and measured offline (Durbin PR 10); items 1, 2 and 4 now run live, checked by
 `tools/sync_check.py` on both cameras and the inertial unit together (findings.md, *Starving
-the host*), including a camera forced off the bus and back. Still to build: item 3, and the
-node that publishes the pairs.
+the host*), including a camera forced off the bus and back. `durbin.rig` is the device a
+consumer runs: pairs of one exposure with both pictures and inertial samples that never go
+back in time, on the controller clock, with every recovery inside it; the check runs on it.
+Each sensor's own frame counter is a second, independent witness: every read of it, on both
+cameras, under load and after a drop, is explained by one delay from strobe to count, with
+one exception in about 45 clean runs still open (findings.md, *Not known*). Still to build: item 3 (the firmware `MARK` is written, not yet
+flashed or measured), and the ROS node in Mongla that publishes the rig (bead m0e).
 
 1. **Raw V4L2 capture** (`durbin/capture.py`, stdlib `ioctl` and `mmap`, no OpenCV): the video
    node and its metadata node per camera, each buffer paired by V4L2 sequence number with

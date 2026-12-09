@@ -11,8 +11,9 @@ caught too: a stream sends edges at 30 Hz or faster, so a second with no record
 while one is wanted is a fault. The link resets the controller through the
 serial bridge's RTS line and reopens the port; the new boot gets the stream
 again. Idle, the controller has nothing to say, so quiet then is not a fault.
-A STREAM refused while the last stream drains is sent again when that stream's
-end is heard, or after 50 ms, never left for the one-second watchdog.
+A STREAM refused while the last stream drains is sent again when the controller
+says the drain is done (`DONE pulse_train`), or after 50 ms, never left for the
+one-second watchdog.
 A stream the controller ends itself, because an edge or a line was lost during
 it, is announced (firmware 1.7.0) and asked for again at once. Records alone do
 not prove a stream: the inertial unit talks without one. A second with records
@@ -29,7 +30,7 @@ from durbin.protocol import parse_line
 KEEP_EVERY_S = 0.25      # three renewals inside the controller's 750 ms lease
 REOPEN_EVERY_S = 0.5
 REASK_AFTER_S = 0.3      # a reconnected controller that says nothing is asked anyway
-REFUSED_RETRY_S = 0.05   # a STREAM refused while the last stream drains; its end usually comes first
+REFUSED_RETRY_S = 0.05   # a STREAM refused while the last stream drains; DONE usually comes first
 SILENT_S = 1.0           # the slowest stream (35 000 us) sends about 120 records a second
 
 
@@ -164,8 +165,8 @@ class Link:
                 # a trigger left idle that long powers the sensors down (findings.md).
                 self.refusals += 1
                 self._refused_at = now
-            elif (self._refused_at is not None and record.kind == 'EVENT' and len(record.fields) >= 2
-                    and record.fields[0] == 'stream_end'):
+            elif self._refused_at is not None and record.kind == 'DONE' and record.fields[:1] == ('pulse_train',):
+                # The old stream's edges are all out: the first moment a STREAM is accepted.
                 self._ask_again(now)
             if (record.kind == 'EVENT' and self._wanted is not None and len(record.fields) >= 3
                     and record.fields[0] == 'stream_end' and record.fields[1] == str(self._request)

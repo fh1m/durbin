@@ -104,11 +104,14 @@ measurement; the error must fall, and the filter's NEES must stay consistent.
 
 The DECXIN's UVC bridge accepts the exposure word and the trigger mode; the AR0234 under it
 applies a double-buffered register two frames later (onsemi AND9812: frame N+2), which is
-the two-frame shift seen between strobe width and picture brightness. Still to learn: the
-bridge's firmware, whether it can pass the sensor's embedded data rows (frame counter and
-register values in the image), and whether the 1 276 us trigger-to-exposure delay is the
-sensor's or the bridge's. A camera module whose firmware we write is the end state if the
-bridge stands in the way.
+the two-frame shift seen between strobe width and picture brightness. The bridge's firmware
+is now read (findings, *The camera bridge*): its own vendor selectors read and write every
+sensor register at run time, volatile, with no flash write, so the sensor is ours without
+replacing the firmware. The cameras cannot be bought again, so the firmware is not
+rewritten. Still to learn: whether the bridge passes the sensor's embedded rows into the
+stream, why the sensor's frame counter resets during triggered streaming, and whether the
+1 276 us trigger-to-exposure delay is the sensor's or the bridge's (now readable in its
+registers).
 
 ## The whole chain: what we own, what we could, what to change
 
@@ -119,7 +122,7 @@ and what owning it would give.
 | link | today | owned? | change, and why |
 |---|---|---|---|
 | exposure timing | our controller triggers, strobes timestamped on its clock | **yes** | keep. Measured: 0 to 1 us between left and right, every frame named |
-| sensor (AR0234) | registers reached only through the DECXIN bridge's UVC controls | no | **Pi 5 CSI.** The Pi 5 has two MIPI CSI-2 ports. An AR0234 MIPI module straight on them gives the sensor's registers, its trigger pin, raw pixels and the sensor's embedded rows. The rows carry a frame counter, so identity comes from the sensor itself. The cost is a kernel driver for the sensor (an out-of-tree AR0234 driver exists for the Pi; to verify) |
+| sensor (AR0234) | every register, read and written at run time through the bridge's vendor selectors (`durbin/bridge.py`) | **yes** | set both sensors identically from our side: integration lines (0x3012), gains (0x305E, 0x3060), window, trigger mode. Read the sensor's temperature beside each calibration. The cameras stay; no new module |
 | compression | MJPEG inside the bridge | no | MJPEG's 8x8 blocks put false edges where stereo matches. Raw over CSI removes them, and the Pi 5's hardware ISP debayers without CPU. Until then, measure the MJPEG decode cost of two 120 fps streams on the Pi; it is likely a whole core |
 | transport | USB 2, per-frame arrival jitter about half a period | partly | the camera PTS makes the jitter harmless for timing. CSI removes USB entirely |
 | inertial unit | BNO08x on I2C, its fusion closed | partly | use its raw gyro and accelerometer only (IMURAW), never its fusion. Then a raw IMU we read over SPI into our own FIFO and timestamps (bead omv) |

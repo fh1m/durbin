@@ -47,6 +47,14 @@ someone else's code, it sits behind one interface we can replace.
 - **Inertial: the BNO08x's raw reports for everything now** (owner). The MPU-6050 is measured
   against it (2 h Allan deviation, sample-time scatter) only if the BNO08x fails a bar.
 
+- **On the vehicle**: Durbin stays a plain library; its node lives in Mongla's
+  `mongla_vision` as the forward camera source, so detection gets frame identity with
+  no second capture of the same camera (owner, 2026-12-10).
+- **Exposure and gain are ours, matched**: the host sets one exposure (the strobe width)
+  and the same gain registers on both sensors, volatile only, logged per frame (owner,
+  2026-12-10).
+- Durbin waits while Mongla is readied for the water test (owner, 2026-12-10).
+
 ## Calibration as a product: calibrated once, checked always
 
 A ZED or a RealSense is calibrated in the factory and then looks after itself. Durbin must

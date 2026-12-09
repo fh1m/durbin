@@ -461,18 +461,29 @@ void command() {
       emit("IMUCFG", "failed");
       return;
     }
+    // Measured once in 30 runs: the setting took but all four queries came back empty. Each
+    // query's SH-2 code is reported, and the readback is tried again before it says observe.
     sh2_SensorConfig_t accel{}, gyro{}, accelRaw{}, gyroRaw{};
-    const bool verified = sh2_getSensorConfig(SH2_ACCELEROMETER, &accel) == SH2_OK &&
-                          sh2_getSensorConfig(SH2_GYROSCOPE_UNCALIBRATED, &gyro) == SH2_OK &&
-                          sh2_getSensorConfig(SH2_RAW_ACCELEROMETER, &accelRaw) == SH2_OK &&
-                          sh2_getSensorConfig(SH2_RAW_GYROSCOPE, &gyroRaw) == SH2_OK &&
-                          accel.reportInterval_us && gyro.reportInterval_us &&
-                          ((!count && !accelRaw.reportInterval_us && !gyroRaw.reportInterval_us) ||
-                           (count && accelRaw.reportInterval_us && gyroRaw.reportInterval_us));
-    char fields[96];
-    snprintf(fields, sizeof fields, "%s,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32,
+    int codes[4] = {};
+    bool verified = false;
+    unsigned tries = 0;
+    while (!verified && tries < 3) {
+      ++tries;
+      accel = gyro = accelRaw = gyroRaw = sh2_SensorConfig_t{};
+      codes[0] = sh2_getSensorConfig(SH2_ACCELEROMETER, &accel);
+      codes[1] = sh2_getSensorConfig(SH2_GYROSCOPE_UNCALIBRATED, &gyro);
+      codes[2] = sh2_getSensorConfig(SH2_RAW_ACCELEROMETER, &accelRaw);
+      codes[3] = sh2_getSensorConfig(SH2_RAW_GYROSCOPE, &gyroRaw);
+      verified = codes[0] == SH2_OK && codes[1] == SH2_OK && codes[2] == SH2_OK && codes[3] == SH2_OK &&
+                 accel.reportInterval_us && gyro.reportInterval_us &&
+                 ((!count && !accelRaw.reportInterval_us && !gyroRaw.reportInterval_us) ||
+                  (count && accelRaw.reportInterval_us && gyroRaw.reportInterval_us));
+    }
+    char fields[128];
+    snprintf(fields, sizeof fields, "%s,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%u,%d,%d,%d,%d",
              verified ? "readback" : "observe", accel.reportInterval_us, gyro.reportInterval_us,
-             accelRaw.reportInterval_us, gyroRaw.reportInterval_us);
+             accelRaw.reportInterval_us, gyroRaw.reportInterval_us, tries, codes[0], codes[1], codes[2],
+             codes[3]);
     emit("IMUCFG", fields);
     emit("EVENT", "imu_reset");
     return;

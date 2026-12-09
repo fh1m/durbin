@@ -82,6 +82,7 @@ static uint64_t lastTriggerRiseTime;
 constexpr unsigned MarkAheadPulses = 4;
 static uint32_t streamRises;
 static int markIndex = -1;
+static unsigned markGapSent;   // the gap asked for: it is seen when a rise comes past half-way to it
 static uint64_t markSentAt;
 static int64_t lastDelayUs = -1;
 // The looping pattern lives in the pulse generator's own memory, 48 words a block.
@@ -494,7 +495,15 @@ void command() {
     return;
   }
   parsed = 0;
-  if (sscanf(input, "MARK %u%n", &request, &parsed) == 1 && input[parsed] == '\0') {
+  unsigned markGapUs = AnchorPeriodUs;
+  if ((sscanf(input, "MARK %u%n", &request, &parsed) == 1 && input[parsed] == '\0') ||
+      (sscanf(input, "MARK %u %u%n", &request, &markGapUs, &(parsed = 0)) == 2 && input[parsed] == '\0')) {
+    // The gap's length is the caller's: one bridge restarts its sensor after a 33 ms gap
+    // (findings.md), and a lock needs only a gap that differs from the period by over 1 ms.
+    if (markGapUs < streamPeriodUs + 1000 || markGapUs > AnchorPeriodUs) {
+      emit("ERROR", "mark_gap");
+      return;
+    }
     if (!streamLeaseUntil || streamRequest != request || streamStopRequestedAt || streamPriming ||
         markIndex >= 0 || streamRises < 2 || (!lockMemory && !findStreamMemory())) {
       emit("ERROR", "mark_unavailable");
@@ -502,7 +511,8 @@ void command() {
     }
     markIndex = (streamRises - 2 + MarkAheadPulses) % StreamLoop;
     rmt_data_t longer = streamPulse[markIndex];
-    longer.duration1 = AnchorPeriodUs - streamHigh;
+    longer.duration1 = markGapUs - streamHigh;
+    markGapSent = markGapUs;
     lockMemory[markIndex] = longer.val;
     markSentAt = esp_timer_get_time();
     return;
@@ -679,7 +689,7 @@ void loop() {
       lastTriggerFallUs = edge.serviceUs;
     if (edge.channel == 'T' && edge.high) {
       const uint64_t rise = edgeTime(edge);
-      if (markIndex >= 0 && lastTriggerRiseTime && rise - lastTriggerRiseTime > (AnchorPeriodUs + streamPeriodUs) / 2) {
+      if (markIndex >= 0 && lastTriggerRiseTime && rise - lastTriggerRiseTime > (markGapSent + streamPeriodUs) / 2) {
         lockMemory[markIndex] = streamPulse[markIndex].val;
         markIndex = -1;
         char fields[48];

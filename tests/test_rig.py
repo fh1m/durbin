@@ -109,10 +109,10 @@ def test_a_camera_back_on_the_bus_asks_for_a_mark_once_its_frames_flow_not_a_new
     feed = FakeFeed()
     rig = Rig(feed, clock=Clock())
     back_on_the_bus(rig, feed)
-    assert ('stop',) not in feed.commands and feed.commands[-1:] != [('write', f'MARK {REQUEST}')]
+    assert ('stop',) not in feed.commands and feed.commands[-1:] != [('write', f'MARK {REQUEST} 12492')]
     feed.items = [('frame', 'L', 0, 5, b'x')]
     rig.poll()
-    assert feed.commands[-1] == ('write', f'MARK {REQUEST}') and ('stop',) not in feed.commands
+    assert feed.commands[-1] == ('write', f'MARK {REQUEST} 12492') and ('stop',) not in feed.commands
 
 
 def test_a_mark_the_controller_cannot_make_falls_back_to_a_new_stream():
@@ -148,7 +148,7 @@ def test_a_returning_camera_locks_on_one_marked_gap_while_the_other_keeps_every_
     times, t = [], 1_000_000.0
     for i, gap in enumerate([33333.0, 36460.0] + [period] * (n - 2)):
         times.append(t)
-        t += 33333.0 if i == marked else gap
+        t += 12492.0 if i == marked else gap
     events = []
     for side, offset in (('L', -5_000_000.0), ('R', -7_000_000.0)):
         if side == 'L':
@@ -175,7 +175,7 @@ def test_a_returning_camera_locks_on_one_marked_gap_while_the_other_keeps_every_
         if item[0] == 'record' and item[1].kind == 'EDGE' and item[1].fields[0] == 'R' and float(item[1].fields[2]) == times[marked + 1]:
             feed.items = [('record', Record(1, 0, 'EVENT', ('mark', str(REQUEST), str(int(times[marked + 1])))))]
             rig.poll()
-    assert ('stop',) not in feed.commands and ('write', f'MARK {REQUEST}') in feed.commands
+    assert ('stop',) not in feed.commands and ('write', f'MARK {REQUEST} 12492') in feed.commands
     paired = {round(p.time_us) for p in pairs}
     after = [round(x) for x in times[marked + 60:n - 20]]
     assert all(x in paired for x in after), 'the returning camera did not lock on the mark'

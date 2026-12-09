@@ -55,6 +55,8 @@ class Rig:
         self._mark_for = None      # the camera that came back and waits for its frames to flow
         self._mark_sent = None     # when the mark was asked for, until the controller says it passed
         self._stream = ('stream', REQUEST, period_us, high_us, *lock_steps)
+        # One and a half periods: 4 ms from one period and from two, so no lost frame can look like it.
+        self.mark_command = f'MARK {REQUEST} {round(1.5 * period_us)}'
         self.sync = StereoSync()
         self.relocks = 0
         self._streamed = False
@@ -94,7 +96,7 @@ class Rig:
             if side == self._mark_for:
                 # Its frames flow again: one gap of the anchor period now falls among them.
                 self._mark_for, self._mark_sent = None, self._clock()
-                self.feed.command('write', f'MARK {REQUEST}')
+                self.feed.command('write', self.mark_command)
             return list(self.sync.frame(side, pts, data))
         if item[0] == 'camera':
             side, what = item[1], item[2]

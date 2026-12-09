@@ -28,8 +28,9 @@ consumer runs: pairs of one exposure with both pictures and inertial samples tha
 back in time, on the controller clock, with every recovery inside it; the check runs on it.
 Each sensor's own frame counter is a second, independent witness: every read of it, on both
 cameras, under load and after a drop, is explained by one delay from strobe to count, with
-one exception in about 45 clean runs still open (findings.md, *Not known*). Still to build: item 3 (the firmware `MARK` is written, not yet
-flashed or measured), and the ROS node in Mongla that publishes the rig (bead m0e).
+one exception in about 45 clean runs still open (findings.md, *Not known*). Item 3 runs on the
+bench (firmware 1.8.0): a camera back on the bus relocks on a mark with the other camera losing
+no frame. Still to build: the ROS node in Mongla that publishes the rig (bead m0e).
 
 1. **Raw V4L2 capture** (`durbin/capture.py`, stdlib `ioctl` and `mmap`, no OpenCV): the video
    node and its metadata node per camera, each buffer paired by V4L2 sequence number with
@@ -39,7 +40,10 @@ flashed or measured), and the ROS node in Mongla that publishes the rig (bead m0
    a camera clock that leaves its line is reported and never published.
 3. **Lock at any time, not only at stream start.** Today the lock needs the stream's two
    anchor gaps. A firmware `MARK` command puts one longer period into a running stream, so
-   a host that restarts mid-stream locks again without stopping the cameras.
+   a host that restarts mid-stream locks again without stopping the cameras. The mark is
+   1.5 periods, 4 ms from one period and from two, so no lost frame can look like it. It
+   restarts both sensors' frame counters, as any irregular trigger interval does (the bridge's
+   doing, not ours to change), and nothing else: the counter check counts from it.
 4. **Trigger mode is set and checked by the capture**, never assumed: `backlight_compensation=2`,
    manual exposure, the exposure word written after the stream starts. A camera that
    free-runs shows as strobes at its own 8.33 ms with the trigger elsewhere: refused.

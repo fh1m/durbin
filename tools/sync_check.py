@@ -16,6 +16,7 @@ their strobe, not failed: a lost frame that is named is the point.
 No picture is kept or written anywhere.
 """
 import argparse
+import bisect
 import glob
 import json
 import os
@@ -45,6 +46,12 @@ IMU_CLOCK_BAR_US = 500.0         # controller sample time against the sensor's o
 IMU_RAW = 'IMUCFG 5000 10000'    # the fused reports as before, plus raw reports carrying the sensor's clock
 IMU_PLAIN = 'IMUCFG 5000 0'
 COUNT_EVERY_S = 1.0              # many reads at many phases: what narrows the delay (findings.md)
+# After a mark the count runs as if it began this many strobes before the long interval
+# (findings.md: 19 marks on each sensor, one delay band, the same as a stream's).
+MARK_RECOUNT = 2
+# A restarted count is checked only by the reads after it, and one read bounds the delay to a
+# window wider than a period, so a restart is followed by a burst of reads at many phases.
+BURST_READS, BURST_EVERY_S = 20, 0.05
 LOCK_FRAMES = 60
 LOCK_WINDOW = 2000               # strobes a segment's lock may search: 17 s at 120 Hz, well past an anchor or a mark
 
@@ -84,6 +91,8 @@ def main():
     ap.add_argument('--drop-left', type=float, default=None, metavar='AT_S',
                     help='take the left camera off the bus for a second at this time: its lost frames must be '
                          'named, it must come back and lock again, and no pair may join different exposures')
+    ap.add_argument('--mark-every', type=float, metavar='S',
+                    help='ask the controller for a mark every S seconds, as a returning camera would')
     ap.add_argument('--save', help='write the strobe times, frame PTS (no pictures), sensor counter reads, clock minima and inertial lines to this JSON file')
     args = ap.parse_args()
 
@@ -140,6 +149,8 @@ def main():
 
     begin = time.monotonic()
     host_clock = ClockMap()
+    reading = {'burst': 0}                   # counter reads left in the burst after a mark
+    marks, backs = [], {'L': [], 'R': []}     # each mark's ending rise (controller); each return (host)
 
     def record(item):
         """Everything the feed delivers, for the offline check; True if the rig may see it too."""
@@ -161,7 +172,10 @@ def main():
                 for side in returning:
                     segments[side].append([len(frames[side]), None, stream_starts[side][-1]])
                 returning.clear()
+            if acknowledged and record.kind == 'EVENT' and record.fields[:2] == ('mark', str(REQUEST)):
+                marks.append(float(record.fields[2]))
             if record.kind == 'EVENT' and record.fields[:1] == ('mark',):
+                reading['burst'] = BURST_READS
                 # The returning camera locks on the marked gap, from where it came back.
                 for side, (first_frame, first_strobe) in returning.items():
                     segments[side].append([first_frame, None, first_strobe])
@@ -177,6 +191,7 @@ def main():
                 if segments[item[1]][-1][1] is None:
                     segments[item[1]][-1][1] = len(frames[item[1]])
                 returning[item[1]] = (len(frames[item[1]]), len(strobes[item[1]]))
+                backs[item[1]].append(time.monotonic() * 1e6)
                 sensors[item[1]].close()
                 sensors[item[1]] = Sensor(devices[item[1]])
         elif item[0] == 'frame':
@@ -225,12 +240,15 @@ def main():
         return out
 
     end = begin + args.seconds
-    counts, dropped_at = [], None
+    counts, dropped_at, marks_sent = [], None, 0
+    next_count = begin + 2.0
     rig.start()
     try:
         while time.monotonic() < end:
-            if time.monotonic() - begin > 2.0 + COUNT_EVERY_S * len(counts):
+            if time.monotonic() > next_count:
                 counts.append(sensor_count())
+                reading['burst'] = max(reading['burst'] - 1, 0)
+                next_count = time.monotonic() + (BURST_EVERY_S if reading['burst'] else COUNT_EVERY_S)
             if args.drop_left is not None and dropped_at is None and time.monotonic() - begin > args.drop_left:
                 dropped_at = time.monotonic() - begin
                 left_usb = usb_device(devices['L'])
@@ -239,6 +257,12 @@ def main():
                     time.sleep(1.0)
                 finally:
                     usb_authorize(left_usb, 1)
+            if args.mark_every and time.monotonic() - begin > args.mark_every * (marks_sent + 1):
+                marks_sent += 1
+                # A mark restarts both counts (findings.md): read them just before it, so the
+                # exposures no read can vouch for are only the few before the mark's long interval.
+                counts.append(sensor_count())
+                feed.command('write', rig.mark_command)
             if args.starve and args.starve[0] < time.monotonic() - begin < args.starve[1]:
                 spin = time.monotonic() + 0.065
                 while time.monotonic() < spin:      # pure Python: holds the interpreter lock, as a busy consumer does
@@ -265,7 +289,7 @@ def main():
 
     if args.save:
         Path(args.save).write_text(json.dumps({'strobes': strobes, 'frames': frames, 'counts': counts,
-                                               'stream_starts': stream_starts, 'clock': list(host_clock._low.values()),
+                                               'stream_starts': stream_starts, 'marks': marks, 'clock': list(host_clock._low.values()),
                                                'inertial': [(r.kind, r.fields) for r in numbered if r.kind in ('IMU', 'IMURAW', 'IMUT')]}))
     if args.discard is not None and args.discard < len(frames['L']):
         del frames['L'][args.discard]
@@ -287,8 +311,14 @@ def main():
         # count steps, and d lies between (read start - strobe e) and (read end - strobe e - 1).
         # Every read of both sensors must admit one d. One exposure missed or added anywhere
         # moves its read's range by a whole period (8.3 ms) and leaves none.
-        missing, delay = 0, [0, float('-inf'), float('inf')]
+        # The bridge restarts its sensor's count at any irregular trigger interval, a stream's
+        # anchors or a mark alike (findings.md), so a read counts from its stream's first strobe
+        # or from MARK_RECOUNT strobes before a mark's long interval, whichever it fits: the starts are hundreds of
+        # strobes apart, so the choice cannot hide one missed exposure. A camera's own return
+        # restarts it at no strobe: its reads until the next start are not counted.
+        missing, returning_reads, ambiguous, delay = 0, 0, 0, [0, float('-inf'), float('inf')]
         delays[side] = delay
+        back_at = [host_clock.controller_us(b) for b in backs[side]]
         for value, start, end, stream in (read[side] for read in counts):
             if value is None or stream < 0:
                 missing += 1
@@ -296,8 +326,26 @@ def main():
             t0, t1 = host_clock.controller_us(start), host_clock.controller_us(end)
             first = stream_starts[side][stream]
             last = stream_starts[side][stream + 1] if stream + 1 < len(stream_starts[side]) else len(strobes[side])
-            low, high = count_delays(value, t0, t1, strobes[side][first:last])
+            # The bridge resets the count inside the mark's long interval, once the regular
+            # strobe fails to come: a read that ends after that moment may show the new count.
+            gaps = [bisect.bisect_left(strobes[side], m, first, last) for m in marks if strobes[side][first] < m]
+            starts = [first] + [g - MARK_RECOUNT for g in gaps
+                                if 0 < g and strobes[side][g - 1] + args.period_us < t1]
+            latest_back = max((b for b in back_at if b < t0), default=None)
+            if latest_back is not None and strobes[side][starts[-1]] < latest_back:
+                returning_reads += 1
+                continue
+            fits = []
+            for begin_at in starts:
+                low, high = count_delays(value, t0, t1, strobes[side][begin_at:last])
+                if max(delay[1], low) < min(delay[2], high):
+                    fits.append((low, high))
+            if len(fits) > 1:
+                ambiguous += 1
+            low, high = fits[-1] if fits else count_delays(value, t0, t1, strobes[side][starts[-1]:last])
             delay[0], delay[1], delay[2] = delay[0] + 1, max(delay[1], low), min(delay[2], high)
+        print(f'  {side}: {len(marks)} mark(s); {returning_reads} read(s) between a return and the next start, '
+              f'{ambiguous} that fit more than one start')
         disagree = delay[0] and delay[1] >= delay[2]
         print(f'  {side}: sensor counter: {delay[0]} reads, {missing} with the camera off the bus; one delay from '
               f'strobe to count fits them all: {"none" if disagree else f"{delay[1]:.0f} to {delay[2]:.0f} us"}')

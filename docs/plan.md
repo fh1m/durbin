@@ -105,6 +105,12 @@ the faster on embedded CPUs). Either one's output becomes a measurement with cov
 into `mongla_localization`, never a second estimator (owner decision). SVIn2 and MINS show
 the same shape underwater and multi-sensor.
 
+The inertial samples are integrated by their own timestamps, never by an assumed rate: the
+BNO08x's fused reports are unevenly spaced (gaps to 11.8 ms at a 3.9 ms accelerometer period,
+consecutive sequence numbers either side), and its raw reports by 7.1 to 12.4 ms at 7.8 ms
+(findings.md). A preintegrator that counts samples, or a driver that resamples onto a fixed
+grid, puts those gaps into the motion.
+
 **Bar:** a known motion in the pool (a taped run) estimated with and without the stereo
 measurement; the error must fall, and the filter's NEES must stay consistent.
 

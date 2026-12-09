@@ -46,6 +46,7 @@ IMU_RAW = 'IMUCFG 5000 10000'    # the fused reports as before, plus raw reports
 IMU_PLAIN = 'IMUCFG 5000 0'
 COUNT_EVERY_S = 1.0              # many reads at many phases: what narrows the delay (findings.md)
 LOCK_FRAMES = 60
+LOCK_WINDOW = 2000               # strobes a segment's lock may search: 17 s at 120 Hz, well past an anchor or a mark
 
 
 def control(device, *settings):
@@ -131,7 +132,8 @@ def main():
     # Each segment is [first frame, end, the stream it starts in]; a stream is known by the strobe
     # index at its acknowledgement, so a lock looks only at its own stream's strobes: every stream
     # starts with the same anchors, which made a lock over all of them ambiguous.
-    segments, camera_events, returning = {'L': [[0, None, 0]], 'R': [[0, None, 0]]}, [], set()
+    # A segment: [first frame, end frame or None, first strobe its lock may use].
+    segments, camera_events, returning = {'L': [[0, None, 0]], 'R': [[0, None, 0]]}, [], {}
     stream_starts = {'L': [], 'R': []}
     acknowledged = False
     counting = True
@@ -157,7 +159,12 @@ def main():
                 for side in stream_starts:
                     stream_starts[side].append(len(strobes[side]))
                 for side in returning:
-                    segments[side].append([len(frames[side]), None, len(stream_starts[side]) - 1])
+                    segments[side].append([len(frames[side]), None, stream_starts[side][-1]])
+                returning.clear()
+            if record.kind == 'EVENT' and record.fields[:1] == ('mark',):
+                # The returning camera locks on the marked gap, from where it came back.
+                for side, (first_frame, first_strobe) in returning.items():
+                    segments[side].append([first_frame, None, first_strobe])
                 returning.clear()
             edge = edge_of(record)
             if edge and acknowledged:      # a line left from an earlier run is read late
@@ -169,7 +176,7 @@ def main():
             if item[2] == 'back':
                 if segments[item[1]][-1][1] is None:
                     segments[item[1]][-1][1] = len(frames[item[1]])
-                returning.add(item[1])
+                returning[item[1]] = (len(frames[item[1]]), len(strobes[item[1]]))
                 sensors[item[1]].close()
                 sensors[item[1]] = Sensor(devices[item[1]])
         elif item[0] == 'frame':
@@ -341,15 +348,13 @@ def main():
         seqs = [s for s, _ in frames[side]]
         skipped = sum(b - a - 1 for a, b in zip(seqs, seqs[1:]) if b - a > 1)
         spans = [(lo, len(frames[side]) if hi is None else hi) for lo, hi, _ in segments[side]]
-        starts = stream_starts[side] + [len(strobes[side])]
         between = len(frames[side]) - sum(hi - lo for lo, hi in spans)
         result, lost, stale_total, locked_all = [], 0, 0, True
         for n, (lo, hi) in enumerate(spans):
             pts = [p / PTS_TICKS_PER_US for p in unwrap32([p for _, p in frames[side][lo:hi]])]
             clock = FrameClock()
-            k = segments[side][n][2]
-            stale = clock.lock_skipping(pts, strobes[side][starts[k]:starts[k + 1]] if k + 1 < len(starts) else [],
-                                        LOCK_FRAMES)
+            first = segments[side][n][2]
+            stale = clock.lock_skipping(pts, strobes[side][first:first + LOCK_WINDOW], LOCK_FRAMES)
             if stale is None:
                 failures.append(f'{side}: no unique lock of the first {LOCK_FRAMES} frames of segment {n} to the strobes')
                 locked_all = False

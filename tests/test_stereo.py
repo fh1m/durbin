@@ -91,3 +91,85 @@ def test_frames_of_the_old_stream_arriving_after_the_new_one_was_announced_are_s
     pairs = feed(sync, stale + events)
     assert sync.locked and not sync.lock_failed and sync.sides["L"].refused == 3
     assert len(pairs) >= 295 and {p.time_us for p in pairs} <= set(s)
+
+
+def two_streams(lost_right=range(380, 410), untriggered_at=450, seed=2):
+    """Two streams 0.5 s apart on one controller clock; the right camera loses frames across the gap
+    and makes one exposure no strobe asked for (a bridge restarting its sensor, measured)."""
+    from test_sync import PERIOD
+    rng = random.Random(seed)
+    first = strobes(400)
+    second = strobes(400, start=first[-1] + 500_000.0)
+    s = first + second
+    events, restream_at = [], first[-1] + 250_000.0
+    for side, offset in (('L', -5_000_000.0), ('R', -7_000_000.0)):
+        pts = pts_of(s, offset)
+        for i, (t, p) in enumerate(zip(s, pts)):
+            events.append((t + rng.uniform(0, 4000), 'strobe', side, t + (0.4 if side == 'R' else 0.0)))
+            if not (side == 'R' and i in lost_right):
+                events.append((t + 3000 + rng.uniform(0, 4000), 'frame', side, int(round(p * PTS_TICKS_PER_US)) % 2**32))
+            if side == 'R' and i == untriggered_at:
+                odd = pts_of([t + PERIOD / 2], offset)[0]
+                events.append((t + PERIOD / 2 + 3000, 'frame', side, int(round(odd * PTS_TICKS_PER_US)) % 2**32))
+    events.append((restream_at, 'restream', None, None))
+    events.sort(key=lambda e: e[0])
+    return first, second, [e[1:] for e in events]
+
+
+def test_a_new_stream_on_the_same_clock_keeps_the_lock_and_never_pairs_an_untriggered_frame():
+    first, second, events = two_streams()
+    sync, pairs = StereoSync(), []
+    for kind, side, value in events:
+        if kind == 'restream':
+            sync.restream()
+        else:
+            pairs += feed(sync, [(kind, side, value)])
+    times = [p.time_us for p in pairs]
+    assert times == sorted(set(times)) and set(times) <= set(first + second)
+    assert all(abs(p.apart_us - 0.4) < 1e-6 for p in pairs)
+    missing = [i for i, t in enumerate(second) if t not in set(times)]
+    # Only what the right camera lost (the second stream's first 10) and the last exposure,
+    # whose frame waits for a strobe after it; a relock would cost the first 60 or more.
+    assert missing == list(range(10)) + [399], f'unpaired after the restream: {missing[:20]}'
+    assert sync.sides['R'].refused >= 1
+
+
+def test_a_restream_before_any_lock_starts_that_side_over():
+    _, events = stream(30)
+    sync = StereoSync()
+    feed(sync, events)
+    assert not sync.locked
+    sync.restream()
+    assert all(s.frames == 0 and not s.strobes for s in sync.sides.values())
+
+
+def test_a_camera_that_returns_with_a_new_clock_relocks_alone():
+    """Left leaves the bus for 50 exposures and comes back with its clock restarted; at the
+    next stream only the left side starts over, and the right's lock is never touched."""
+    rng = random.Random(3)
+    first = strobes(400)
+    second = strobes(400, start=first[-1] + 500_000.0)
+    events = []
+    for side, offsets in (('L', (-5_000_000.0, +9_000_000.0)), ('R', (-7_000_000.0, -7_000_000.0))):
+        for stream_strobes, offset, base in ((first, offsets[0], 0), (second, offsets[1], 400)):
+            for i, (t, p) in enumerate(zip(stream_strobes, pts_of(stream_strobes, offset))):
+                events.append((t + rng.uniform(0, 4000), 'strobe', side, t + (0.4 if side == 'R' else 0.0)))
+                if not (side == 'L' and 350 <= base + i < 400):
+                    events.append((t + 3000 + rng.uniform(0, 4000), 'frame', side,
+                                   int(round(p * PTS_TICKS_PER_US)) % 2**32))
+    events.append((first[-1] + 250_000.0, 'back', 'L', None))
+    events.sort(key=lambda e: e[0])
+    sync, pairs = StereoSync(), []
+    right_side = None
+    for _, kind, side, value in events:
+        if kind == 'back':
+            right_side = sync.sides['R']
+            sync.reset('L')
+            sync.restream()
+        else:
+            pairs += feed(sync, [(kind, side, value)])
+    times = {p.time_us for p in pairs}
+    assert all(abs(p.apart_us - 0.4) < 1e-6 for p in pairs) and times <= set(first + second)
+    assert [i for i, t in enumerate(first) if t not in times] == list(range(350, 400))
+    assert [i for i, t in enumerate(second) if t not in times] == [399]
+    assert sync.sides['R'] is right_side and sync.sides['R'].refused == 0

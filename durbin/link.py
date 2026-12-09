@@ -11,6 +11,8 @@ caught too: a stream sends edges at 30 Hz or faster, so a second with no record
 while one is wanted is a fault. The link resets the controller through the
 serial bridge's RTS line and reopens the port; the new boot gets the stream
 again. Idle, the controller has nothing to say, so quiet then is not a fault.
+A STREAM refused while the last stream drains is sent again when that stream's
+end is heard, or after 50 ms, never left for the one-second watchdog.
 A stream the controller ends itself, because an edge or a line was lost during
 it, is announced (firmware 1.7.0) and asked for again at once. Records alone do
 not prove a stream: the inertial unit talks without one. A second with records
@@ -27,6 +29,7 @@ from durbin.protocol import parse_line
 KEEP_EVERY_S = 0.25      # three renewals inside the controller's 750 ms lease
 REOPEN_EVERY_S = 0.5
 REASK_AFTER_S = 0.3      # a reconnected controller that says nothing is asked anyway
+REFUSED_RETRY_S = 0.05   # a STREAM refused while the last stream drains; its end usually comes first
 SILENT_S = 1.0           # the slowest stream (35 000 us) sends about 120 records a second
 
 
@@ -47,7 +50,8 @@ class Link:
         self._reask_at = None          # after a reconnect: ask once, on the first record
         self._flowing = -1e9           # last trigger edge: proof the stream itself runs
         self._dead_asked = False
-        self.drops = self.reconnects = self.restarts = self.silences = self.restreams = 0
+        self._refused_at = None        # the controller refused our STREAM: ask again when the old one ends
+        self.drops = self.reconnects = self.restarts = self.silences = self.restreams = self.refusals = 0
         self._connect()
 
     def _connect(self) -> bool:
@@ -87,6 +91,7 @@ class Link:
         self._dead_asked = False
 
     def stop(self) -> None:
+        self._refused_at = None
         if self._wanted is not None:
             self._wanted = None
             self._send(f'STOP {self._request}')
@@ -109,6 +114,8 @@ class Link:
         if self._wanted is not None and self._reask_at is None and now - self._kept >= KEEP_EVERY_S:
             self._send(f'KEEP {self._request}')
             self._kept = now
+        if self._refused_at is not None and now - self._refused_at >= REFUSED_RETRY_S:
+            self._ask_again(now)
         if self._port is None:
             return []
         try:
@@ -152,6 +159,14 @@ class Link:
                     self._send(self._wanted)
                     self._kept = now
             self._boot = record.boot
+            if record.kind == 'ERROR' and record.fields[:1] == ('stream_unavailable',) and self._wanted is not None:
+                # A STOP then a STREAM: the old stream drains to its period's end first, and
+                # a trigger left idle that long powers the sensors down (findings.md).
+                self.refusals += 1
+                self._refused_at = now
+            elif (self._refused_at is not None and record.kind == 'EVENT' and len(record.fields) >= 2
+                    and record.fields[0] == 'stream_end'):
+                self._ask_again(now)
             if (record.kind == 'EVENT' and self._wanted is not None and len(record.fields) >= 3
                     and record.fields[0] == 'stream_end' and record.fields[1] == str(self._request)
                     and record.fields[2] != 'stop'):
@@ -160,6 +175,12 @@ class Link:
                 self._send(self._wanted)
                 self._kept = self._flowing = now
         return records
+
+    def _ask_again(self, now) -> None:
+        self._refused_at = None
+        if self._wanted is not None:
+            self._send(self._wanted)
+            self._kept = self._flowing = now
 
     def _silent(self, now) -> None:
         self.silences += 1

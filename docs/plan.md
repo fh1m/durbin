@@ -21,7 +21,10 @@ Sources are listed at the end.
 
 ## Phase 1. Every frame named in hardware, live (the do-or-die part)
 
-Built and measured offline (Durbin PR 10). Still to build:
+Built and measured offline (Durbin PR 10); items 1, 2 and 4 now run live, checked by
+`tools/sync_check.py` on both cameras and the inertial unit together (findings.md, *Starving
+the host*), including a camera forced off the bus and back. Still to build: item 3, and the
+node that publishes the pairs.
 
 1. **Raw V4L2 capture** (`durbin/capture.py`, stdlib `ioctl` and `mmap`, no OpenCV): the video
    node and its metadata node per camera, each buffer paired by V4L2 sequence number with
@@ -109,7 +112,7 @@ is now read (findings, *The camera bridge*): its own vendor selectors read and w
 sensor register at run time, volatile, with no flash write, so the sensor is ours without
 replacing the firmware. The cameras cannot be bought again, so the firmware is not
 rewritten. Still to learn: whether the bridge passes the sensor's embedded rows into the
-stream, why the sensor's frame counter resets during triggered streaming, and whether the
+stream, and whether the
 1 276 us trigger-to-exposure delay is the sensor's or the bridge's (now readable in its
 registers).
 

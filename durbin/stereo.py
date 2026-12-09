@@ -6,8 +6,9 @@ exposure's strobe time on the controller clock, the clock the inertial unit is
 stamped on. It never pairs by arrival or by count.
 
 A stream is locked from its start, where the two anchor gaps make the match of
-frames to strobes unique (`durbin.sync`). So a new stream is announced with
-`start()`; until both cameras lock, nothing comes out, and a lock that cannot
+frames to strobes unique (`durbin.sync`). The first stream, or one after the
+controller rebooted, is announced with `start()`; a later stream on the same
+controller clock with `restream()`, which keeps a lock. Until both cameras lock, nothing comes out, and a lock that cannot
 be made (a frame lost inside the first ones) is reported by `lock_failed`, for
 the caller to ask the stream again. A frame is placed only once strobes after
 it have arrived, because the controller's edges and the camera's frames come
@@ -63,6 +64,25 @@ class StereoSync:
         """A new stream: everything before it is forgotten."""
         self.sides = {'L': _Side(), 'R': _Side()}
         self.lock_failed = False
+
+    def restream(self):
+        """The controller streams again on the same clock: a lock holds, an unlocked side starts over.
+
+        A lock is the line from a camera's clock to the controller's, and both clocks run on
+        through a new stream, a lost frame or a bridge that restarts its sensor. Only a
+        controller that rebooted (its clock restarted) needs start().
+        """
+        for name, s in self.sides.items():
+            if s.clock.line is None:
+                self.sides[name] = _Side()
+        self.lock_failed = False
+
+    def reset(self, side):
+        """This camera's clock may have restarted (it left the bus and came back): start it over.
+
+        It locks again on the next stream's anchors; the other camera keeps its lock.
+        """
+        self.sides[side] = _Side()
 
     @property
     def locked(self):

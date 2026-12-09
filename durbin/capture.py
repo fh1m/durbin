@@ -87,7 +87,11 @@ class Pairer:
 def metadata_node(video_path):
     """uvcvideo registers a camera's metadata node right after its video node."""
     real = os.path.realpath(video_path)
-    number = int(re.search(r'(\d+)$', real)[1])
+    found = re.search(r'(\d+)$', real)
+    if found is None:
+        # A udev link whose camera is off the bus resolves to itself: the camera is missing.
+        raise FileNotFoundError(2, 'no video node behind this path', video_path)
+    number = int(found[1])
     return re.sub(r'\d+$', str(number + 1), real)
 
 

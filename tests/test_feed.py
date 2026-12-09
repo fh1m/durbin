@@ -109,17 +109,20 @@ def worst_gap_ms_under_a_greedy_consumer(make_feed):
             pass
     feed.close()
     made = [item[3] for item in got if item[0] == 'frame']
-    assert len(made) > 30
-    return max(b - a for a, b in zip(made, made[1:])) / 1000.0
+    assert len(made) >= 2, 'nothing to measure a gap between'
+    return max(b - a for a, b in zip(made, made[1:])) / 1000.0, len(made)
 
 
 def test_a_consumer_holding_the_interpreter_lock_cannot_stall_the_capture_process():
-    assert worst_gap_ms_under_a_greedy_consumer(CaptureProcess) < 15.0
+    worst, made = worst_gap_ms_under_a_greedy_consumer(CaptureProcess)
+    # a frame every ~2 ms for 1.5 s is ~700; a stalled producer makes a fraction of that
+    assert worst < 15.0 and made > 200, (worst, made)
 
 
 def test_the_thread_feed_alone_is_stalled_by_such_a_consumer():
     # The measurement CaptureProcess exists for: in the consumer's interpreter the readers wait.
-    assert worst_gap_ms_under_a_greedy_consumer(Feed) > 15.0
+    worst, made = worst_gap_ms_under_a_greedy_consumer(Feed)
+    assert worst > 15.0, (worst, made)      # fewer frames made is more of the same evidence
 
 
 class DroppingCamera(FakeCamera):

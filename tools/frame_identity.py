@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Prove which picture belongs to which exposure, from the pictures.
 
-Runs the trigger at 30 Hz and steps the exposure between two values about once
-a second. Each picture is matched to the exposure nearest it in time, and the
-match is checked against the picture: its brightness must
-be that exposure's, as the strobe pin measured it. Fails if any picture shows
-another exposure, if an exposure has no picture or two, or if the scene is too
-dark for the two exposures to differ.
+Runs the trigger and steps the exposure between two values about once a
+second. Pictures are named by count: the offset between picture number and
+exposure number is read at every step, and it must be one offset for every
+step and every picture, the same on both cameras. Host arrival times are not
+used to name a picture, because at 120 Hz USB jitters by half a period. Fails
+if any picture shows another exposure's brightness (the strobe pin measures
+each exposure), if a picture is lost between steps, if the cameras disagree,
+or if the scene is too dark for the two exposures to differ.
 
 Needs OpenCV on the host; no picture is written anywhere.
 """
@@ -28,7 +30,7 @@ import serial
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from durbin.cleanup import on_exit  # noqa: E402
-from durbin.identity import disagreements, nearest_in_time, steps, two_levels  # noqa: E402
+from durbin.identity import by_count, disagreements, two_levels  # noqa: E402
 from durbin.protocol import edge_of, lost_messages, parse_line  # noqa: E402
 from durbin.timing import exposures, trigger_rises  # noqa: E402
 
@@ -159,7 +161,7 @@ def main():
 
     records = [r for r in map(parse_line, data.split(b'\n')) if r]
     first = next((i for i, r in enumerate(records) if r.kind == 'ACK'), None)
-    failures = []
+    failures, shifts = [], {}
     if first is None:
         sys.exit('FAIL: the controller did not accept STREAM')
     edges = [e for e in map(edge_of, records[first:]) if e]
@@ -186,34 +188,30 @@ def main():
                 runs = [[k, len(list(g))] for k, g in itertools.groupby(round(v / grain) * grain for v in series)]
                 print(f'     {name}, value x count: ' + ' '.join(f'{k:g}x{n}' for k, n in runs[:40]))
             continue
-        matched = nearest_in_time(starts, [arrived for arrived, _ in frames], args.period_us * 1000)
-        own = disagreements(widths, brightness, matched)
-        before = disagreements(widths, brightness, matched, back=1)
-        first = matched[0]
-        missing = sorted(set(range(first, len(shots))) - set(matched))
-        doubled = len(matched) - len(set(matched))
-        delays = [(arrived - starts[m]) / 1e6 for (arrived, _), m in zip(frames, matched) if m >= 0]
-        print(f'     matched to the exposure nearest in time; first picture is exposure {first}')
-        print(f'     pictures whose brightness is not that exposure\'s: {own}   not the one before it: {before}')
-        print(f'     exposures after the first with no picture: {len(missing)}   with two: {doubled}')
-        print(f'     arrival minus exposure start, by the USB clock mapping (itself good to a few ms): '
+        # By count, not by arrival time: at 120 Hz USB delivers frames with jitter of
+        # half a period, so the nearest exposure in time is often the wrong one.
+        shift = by_count(widths, brightness)
+        shifts[side] = shift
+        if shift is None:
+            failures.append(f'{side}: no single picture-to-exposure offset explains every picture '
+                            '(a picture lost or added between steps, or too few steps)')
+            continue
+        own = disagreements(widths, brightness, [k + shift for k in range(len(frames))])
+        missing = len(shots) - shift - len(frames)
+        delays = [(arrived - starts[k + shift]) / 1e6 for k, (arrived, _) in enumerate(frames)
+                  if k + shift < len(shots)]
+        print(f'     picture k is exposure k + {shift}; pictures not showing it: {own}; '
+              f'exposures after the first picture with none: {missing}')
+        print(f'     arrival minus exposure start, by the USB clock mapping (information only): '
               f'{statistics.median(delays):.1f} ms ({min(delays):.1f}..{max(delays):.1f})')
-        # Independent of the clock mapping: a changed picture that arrives sooner after the
-        # write than one trigger period cannot be from an exposure before the write.
-        changed = steps(brightness)
-        soonest = min(((frames[j][0] - wrote) / 1e6 for wrote, _ in writes[1:]
-                       for j in changed if frames[j][0] > wrote
-                       and not any(wrote < frames[k][0] < frames[j][0] for k in changed)), default=None)
-        print(f'     soonest changed picture after an exposure write began: {soonest:.1f} ms '
-              f'(trigger period {args.period_us / 1000:.1f} ms)' if soonest is not None else '     no step seen')
         if own:
-            failures.append(f'{side}: {own} pictures do not show the exposure they are matched to')
-        if not before:
-            failures.append(f'{side}: the run cannot tell an exposure from the one before it')
-        if missing or doubled:
-            failures.append(f'{side}: {len(missing)} exposures without a picture, {doubled} with two')
-        if soonest is None or soonest >= args.period_us / 1000:
-            failures.append(f'{side}: no changed picture arrived within one period of its write')
+            failures.append(f'{side}: {own} pictures do not show the exposure their count names')
+        if missing:
+            failures.append(f'{side}: {missing} exposures at the end without a picture')
+    if len(shifts) == 2 and None not in shifts.values() and len(set(shifts.values())) != 1:
+        failures.append(f'the two cameras disagree on which exposure a picture is: {shifts}')
+    elif len(shifts) == 2 and None not in shifts.values():
+        print(f'  stereo: left and right picture k are the same exposure, k + {shifts["L"]}')
     for failure in failures:
         print('FAIL:', failure)
     print('ok' if not failures else f'{len(failures)} check(s) failed')

@@ -1,4 +1,4 @@
-from durbin.identity import offsets, steps, two_levels
+from durbin.identity import by_count, offsets, steps, two_levels
 
 
 def series(blocks, low, high, length=20):
@@ -68,3 +68,25 @@ def test_a_few_stray_values_do_not_move_the_levels():
     series = [800] * 4 + ([2900] * 120 + [4900] * 120) * 3
     assert two_levels(series)
     assert steps(series) == [124 + 120 * k for k in range(5)]
+
+
+# Kutum, 2026-12-09, 120 Hz with the lock: host arrival times jitter by half a
+# period (USB delivery), so nearest-in-time put a fifth of the pictures on the
+# wrong exposure; by count, one shift of 2 explained all 954 pictures on both cameras.
+
+def test_by_count_a_steady_shift_names_every_picture():
+    widths = series(6, 600, 1500)
+    brightness = [w / 30 for w in widths[2:]]          # picture k is exposure k + 2
+    assert by_count(widths, brightness) == 2
+
+
+def test_by_count_refuses_a_run_with_a_lost_picture():
+    widths = series(6, 600, 1500)
+    pictures = widths[2:]
+    del pictures[50]                                    # one picture never arrived
+    assert by_count(widths, [w / 30 for w in pictures]) is None
+
+
+def test_by_count_refuses_too_few_steps_to_be_sure():
+    widths = series(2, 600, 1500)
+    assert by_count(widths, [w / 30 for w in widths]) is None

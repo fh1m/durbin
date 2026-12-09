@@ -86,3 +86,25 @@ def nearest_in_time(starts, arrivals, period):
     """Match each arrival to the start nearest its cluster, tolerant of jitter around a start."""
     shift = period / 2 - phase(starts, arrivals, period)
     return latest_before(starts, [a + shift for a in arrivals])
+
+
+def by_count(exposure_widths, picture_brightness, least_steps=3):
+    """Exposure index minus picture index, the same for every picture, or None.
+
+    Host arrival times cannot name a picture at 120 Hz: USB delivers frames with
+    jitter of half a period. Counting can. The offset is read at every step of
+    the exposure and must be the same at all of them, and with it every
+    picture must show its exposure's level; a lost or extra picture between two
+    steps changes the offset and is refused, never guessed across.
+    """
+    found = offsets(exposure_widths, picture_brightness)
+    if found is None or len(found) < least_steps or len(set(found)) != 1:
+        return None
+    shift = -found[0]
+    pairs = [(k, k + shift) for k in range(len(picture_brightness)) if 0 <= k + shift < len(exposure_widths)]
+    if len(pairs) < len(picture_brightness) - abs(shift):
+        return None
+    wide, bright = _middle(exposure_widths), _middle(picture_brightness)
+    if any((picture_brightness[k] > bright) != (exposure_widths[e] > wide) for k, e in pairs):
+        return None
+    return shift

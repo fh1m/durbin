@@ -7,7 +7,6 @@ or any rate is outside the tolerance.
 """
 import argparse
 import glob
-import statistics
 import sys
 import time
 from pathlib import Path

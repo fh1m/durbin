@@ -20,7 +20,11 @@ project's ledger, not reproduced; treat as a lead).
 | A period of 8 328 us holds every exposure: 598 of 598, and 598 USB frames | measured here 2026-12-09, 5 s |
 | Written before the stream starts, the exact exposure word is accepted and ignored | prototype |
 | 8 340 us gives 104 exposures of 120; 10 050 us gives half; 11 111 us gives all | prototype. Odd enough to need its own sweep |
-| The bridge holds the newest image until the next trigger; a JPEG belongs to the exposure after the one its USB stamp suggests | prototype (shutter-width correlation 0.914 to 0.997); not optical proof |
+| **Each picture is its own exposure's.** With the trigger at 30 Hz and the exposure stepped between 407 and 2 385 us, every picture's brightness is that of the exposure nearest it in time, as the strobe pin measured it: 0 disagreements on both cameras in 6 of 6 runs, against 7 per run for the exposure before; no exposure without a picture and none with two | measured here 2026-12-09, `tools/frame_identity.py` |
+| The same without any clock mapping: the first picture at a new exposure reached the host 19 to 24 ms after the exposure write began, with no old-exposure picture between, and triggers are 33.3 ms apart. So a picture is not held until the next trigger | measured here 2026-12-09. **Against the prototype**, which had each JPEG belonging to the exposure after the one its USB stamp suggests |
+| The first two exposures after the stream starts gave no picture when OpenCV captured (6 of 6 runs); `v4l2-ctl` counted a frame for every trigger | measured here 2026-12-09. Not explained; match by time, never by counting from the start |
+| **The camera must be in its 120 fps mode.** Left at 30 fps (what OpenCV does unless told), the exposure word is not exact (400 asked gave 603 us, preset 39 gave 1 128), the strobe pin is silent at 2 400 us while the pictures do brighten, and other values give 3 226 and 2 460 us alternating. At 120 fps every value from 100 to 6 000 us asked gave its own width on every trigger (112 to 5 959 us) | measured here 2026-12-09 |
+| Proved only at 30 Hz triggers. At 120 Hz the same match has not been run | open |
 | 800x600 corrupts USB buffers | prototype |
 | Both cameras report serial `01.00.00`; only the USB port tells them apart | measured here 2026-12-09 |
 | Trigger pulse at least 3 ms; trigger and strobe pins 1.8 V; exposure must be manual in trigger mode | manual |
@@ -50,7 +54,7 @@ project's ledger, not reproduced; treat as a lead).
 
 ## Not known
 
-- Which JPEG belongs to which exposure, proved by a time code in the picture.
+- Frame identity at 120 Hz triggers (proved at 30 Hz, by exposure steps seen in the pictures).
 - Any stereo calibration that holds: the prototype's residual was 2 to 8 px vertical.
 - Camera-to-inertial rotation, offset and time offset.
 - Anything through a housing window, or in water.

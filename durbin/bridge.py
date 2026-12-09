@@ -121,6 +121,23 @@ def count_delays(value, start_us, end_us, strobes_us):
     return lowest, highest
 
 
+FRAME_LENGTH, LINE_LENGTH = 0x300A, 0x300C
+# The pixel clock, from the one frame time measured to count: 757 lines of 612 at 8 328 us.
+PIXEL_CLOCK_HZ = 757 * 612 / 8328e-6
+FRAME_TIME_TOLERANCE_US = 50    # half the edge measured at 90 fps (11 000 us against 11 104)
+
+
+def frame_time_us(frame_length, line_length):
+    return frame_length * line_length / PIXEL_CLOCK_HZ * 1e6
+
+
+def frame_time_matches(frame_length, line_length, period_us):
+    """In trigger mode the sensor counts only while each trigger comes within about 0.1 ms of
+    its own frame time; a trigger off it restarts the count (findings.md). The bridge sets the
+    frame time from the UVC rate, so the rate asked for must match the trigger period."""
+    return abs(frame_time_us(frame_length, line_length) - period_us) <= FRAME_TIME_TOLERANCE_US
+
+
 RESET_REGISTER = 0x301A
 STREAM_BIT, GPI_EN_BIT = 1 << 2, 1 << 8
 

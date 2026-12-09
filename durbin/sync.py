@@ -22,6 +22,7 @@ LOCK_MARGIN_US = 1000.0  # the next alignment measured 25 000 us off
 PLACE_US = 100.0         # a period is 8 328 us; a frame this far off is not explained
 PAIR_US = 50.0           # left and right strobes of one trigger: within 1 us measured
 WINDOW = 400             # pairs kept for the running fit
+STALE_SKIP = 4           # frames ahead of a stream's first: one stranded by the last stop, measured
 
 
 def unwrap32(values):
@@ -90,6 +91,17 @@ class FrameClock:
         self.line = _fit(list(self._pairs))
         self.last = None
         return True
+
+    def lock_skipping(self, pts_us, strobe_us, frames):
+        """Lock on `frames` frames, skipping up to STALE_SKIP leading ones; how many, or None.
+
+        A camera stopped mid-stream keeps its last exposure and delivers it
+        first when streamed again, so the first frame need not be the first strobe's.
+        """
+        for skip in range(min(STALE_SKIP, len(pts_us) - frames) + 1):
+            if self.lock(pts_us[skip:skip + frames], strobe_us):
+                return skip
+        return None
 
     def place(self, pts_us, strobe_us):
         """The strobe this frame came from, or None when no strobe explains it."""

@@ -15,7 +15,7 @@ def test_the_tag_is_the_largest_whole_millimetre_that_fits_the_paper():
 
 def test_the_pdf_draws_each_tag_where_kalibr_expects_it_at_exact_size(monkeypatch):
     drawn = []
-    monkeypatch.setattr(aprilgrid, 'tag_bits', lambda i: drawn.append(i) or [[True] * 8 for _ in range(8)])
+    monkeypatch.setattr(aprilgrid, 'tag_bits', lambda i: drawn.append(i) or [[(r + c) % 2 == 0 for c in range(6)] for r in range(6)])
     data = aprilgrid.pdf('a4', 7, 5, 25.0, 0.3)
     assert drawn == list(range(35))                          # id = columns x row + column
     # every object the index names starts where the index says
@@ -26,3 +26,9 @@ def test_the_pdf_draws_each_tag_where_kalibr_expects_it_at_exact_size(monkeypatc
     squares = re.findall(rb'0 g ([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+) re f', data)
     sizes = {round(float(w) / aprilgrid.PT, 3) for _, _, w, h in squares}
     assert 25.0 in sizes and 7.5 in sizes                    # the tags, and the corner squares
+    # Kalibr's two-bit border: the white cells start two cells (5 mm) inside each tag
+    whites = re.findall(rb'1 g ([\d.]+) ([\d.]+) [\d.]+ [\d.]+ re f', data)
+    assert len(whites) == 35 * 18
+    lowest_x = min(float(x) for x, _ in whites) / aprilgrid.PT
+    tag0_x = min(float(x) for x, _, w, _ in squares if round(float(w) / aprilgrid.PT, 3) == 25.0) / aprilgrid.PT
+    assert abs(lowest_x - tag0_x - 2 * 2.5) < 0.01 or abs(lowest_x - tag0_x - 3 * 2.5) < 0.01

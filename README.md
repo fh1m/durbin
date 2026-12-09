@@ -59,6 +59,7 @@ tools/trigger_window.py     the trigger regimes and the long run, as an experime
 tools/imu_check.py          restart the controller N times and grade the inertial rates
 tools/sync_check.py         both cameras and the IMU live: every frame on its strobe, every strobe counted by both sensors, no sample lost
 tools/sensor_regs.py        read, dump or set a camera's sensor registers (volatile; OTP refused)
+tools/aprilgrid.py          a Kalibr AprilGrid as an exact-size PDF and its target file (needs OpenCV)
 tests/                      hardware-free
 docs/findings.md            what is known, and how well
 docs/plan.md                from a synced pair to depth the vehicle can trust, phase by phase

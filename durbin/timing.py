@@ -55,3 +55,21 @@ def stereo_skew(left, right, window_us=4_000):
         if right and abs(right[index].start_us - shot.start_us) <= window_us:
             skews.append(right[index].start_us - shot.start_us)
     return skews
+
+
+def suspect_pairs(left, right, max_skew_us=5, max_width_change_us=20):
+    """Indices of stereo pairs that should not be used as one instant.
+
+    A pair is suspect when the two exposures did not start together, when
+    their widths differ, or when the width is not the typical one: at 120 Hz
+    the cameras re-time themselves about every 110 s and cut one exposure
+    short as they do (findings.md, Trigger regimes).
+    """
+    if not left or len(left) != len(right):
+        return None
+    typical = sorted(shot.width_us for shot in left)[len(left) // 2]
+    return [i for i, (a, b) in enumerate(zip(left, right))
+            if abs(b.start_us - a.start_us) > max_skew_us
+            or abs(a.width_us - b.width_us) > max_width_change_us
+            or abs(a.width_us - typical) > max_width_change_us
+            or abs(b.width_us - typical) > max_width_change_us]

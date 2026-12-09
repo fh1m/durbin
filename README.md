@@ -37,6 +37,8 @@ durbin/timing.py            edges to exposures, delays and stereo skew
 durbin/identity.py          pictures matched to exposures, checked by brightness
 tools/trigger_check.py      run the trigger against real cameras and grade it
 tools/frame_identity.py     prove which picture is which exposure (needs OpenCV)
+tools/period_sweep.py       which trigger periods every camera follows
+tools/trigger_window.py     the trigger regimes and the long run, as an experiment
 tools/imu_check.py          restart the controller N times and grade the inertial rates
 tests/                      hardware-free
 docs/findings.md            what is known, and how well
@@ -62,6 +64,10 @@ The host needs only Python 3.10 or newer and `pyserial`, plus `v4l2-ctl` for the
 | trigger loopback | GPIO7 | from GPIO4 through 100 ohm |
 | strobe, each camera | GPIO1, GPIO2 | camera pin 4 through 4.8 k to a 2N2222 base (10 k to ground); collector pulled to 3.3 V by 10 k. Inverting: exposure start is the falling edge |
 | inertial | GPIO5 SCL, GPIO6 SDA, GPIO44 interrupt, GPIO8 reset | GPIO3 held high; GPIO43 and GPIO9 are wired but unused: the unit is strapped for I2C |
+
+**Key point:** the cameras are slaved to the pulse only at 99.5 Hz and slower (period at
+least 9 450 us plus the exposure). At 120 Hz they run on their own timer, kept in step, and
+re-time themselves every 110 s with one short exposure; `docs/findings.md`, Trigger regimes.
 
 **Warning:** put the cameras in their 120 fps mode before triggering; at 30 fps the exposure
 and the strobe pin are not exact. And the camera pins are 1.8 V logic. Never drive them from 3.3 V directly.

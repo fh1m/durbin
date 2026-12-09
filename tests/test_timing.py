@@ -37,3 +37,14 @@ def test_an_unfinished_exposure_is_dropped():
     edges = [Edge('L', False, 10), Edge('L', False, 500), Edge('L', True, 1100)]
     assert exposures(edges, 'L') == [Exposure(500, 600)]
     assert exposures([Edge('L', False, 0), Edge('L', True, 90_000)], 'L') == []
+
+
+def test_a_cut_short_exposure_and_a_skewed_pair_are_flagged():
+    from durbin.timing import Exposure, suspect_pairs
+    left = [Exposure(8328 * i, 604) for i in range(10)]
+    right = [Exposure(8328 * i, 604) for i in range(10)]
+    assert suspect_pairs(left, right) == []
+    left[4] = right[4] = Exposure(8328 * 4, 427)          # both cut short together
+    right[7] = Exposure(8328 * 7 + 1499, 604)             # one camera a frame late
+    assert suspect_pairs(left, right) == [4, 7]
+    assert suspect_pairs(left, right[:-1]) is None        # unequal counts are not paired at all

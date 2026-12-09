@@ -3,8 +3,10 @@
 
     python3 tools/aprilgrid.py --paper a4 --out ~/print/durbin-aprilgrid-a4
 
-The grid is Kalibr's: tag36h11, tag id = columns x row + column counted from the bottom
-left, tags tagSpacing x tagSize apart, a black square at every crossing of the gaps. The
+The grid is Kalibr's: tag36h11 with a black border two bits wide (Kalibr's detector expects
+two; the usual AprilTag has one), so a tag is 10 x 10 cells and tagSize is the whole black
+square; tag id = columns x row + column counted from the bottom left; tags tagSpacing x
+tagSize apart; a black square at every crossing of the gaps. The
 PDF draws in millimetres with no scaling; print it at 100 % ("actual size"), then measure
 the 100 mm bar and one tag's black square. If the tag is not the size written beside it,
 put the measured size in the .yaml (tagSize, metres) before calibrating. Mount the print
@@ -22,12 +24,16 @@ TEXT_MM = 14.0          # room under the grid for the scale bar and the label
 PT = 72.0 / 25.4        # points per millimetre
 
 
+BORDER_BITS = 2        # Kalibr's: its detector is built with a black border two bits wide
+CELLS = 6 + 2 * BORDER_BITS
+
+
 def tag_bits(tag_id):
-    """8 x 8 cells, the black border included: True where the cell is black."""
+    """The 6 x 6 data bits, top row first: True where the cell is black."""
     import cv2
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
-    image = cv2.aruco.generateImageMarker(dictionary, tag_id, 8)
-    return [[image[r][c] < 128 for c in range(8)] for r in range(8)]
+    image = cv2.aruco.generateImageMarker(dictionary, tag_id, 8)      # one border bit each side
+    return [[image[r][c] < 128 for c in range(1, 7)] for r in range(1, 7)]
 
 
 def layout(paper, cols, rows, spacing):
@@ -49,16 +55,16 @@ def pdf(paper, cols, rows, size, spacing):
     def rect(x, y, w, h, grey=0):
         ops.append(f'{grey} g {x * PT:.3f} {y * PT:.3f} {w * PT:.3f} {h * PT:.3f} re f')
 
-    cell = size / 8
+    cell = size / CELLS
     for row in range(rows):
         for col in range(cols):
             tx, ty = x0 + gap + col * (size + gap), y0 + gap + row * (size + gap)
             rect(tx, ty, size, size)
             bits = tag_bits(cols * row + col)
-            for r in range(8):                  # image row 0 is the tag's top
-                for c in range(8):
+            for r in range(6):                  # data row 0 is the tag's top
+                for c in range(6):
                     if not bits[r][c]:
-                        rect(tx + c * cell, ty + (7 - r) * cell, cell, cell, grey=1)
+                        rect(tx + (BORDER_BITS + c) * cell, ty + (CELLS - 1 - BORDER_BITS - r) * cell, cell, cell, grey=1)
     for i in range(cols + 1):                   # a black square at every crossing of the gaps
         for j in range(rows + 1):
             rect(x0 + i * (size + gap), y0 + j * (size + gap), gap, gap)

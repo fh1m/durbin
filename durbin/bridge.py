@@ -62,12 +62,18 @@ class Sensor:
         Of the four transfers only GET selector 5 runs the I2C read; the others set its address
         and fetch the result from the bridge's RAM. A read of 22 ms is placed by these bounds.
         """
-        query(self.fd, SET_CUR, SEL_ADDRESS, struct.pack('<H', register), self._ioctl)
-        start = time.monotonic() * 1e6
-        query(self.fd, GET_CUR, SEL_VALUE, bytes(2), self._ioctl)
-        end = time.monotonic() * 1e6
-        query(self.fd, SET_CUR, SEL_RAM_POINTER, struct.pack('<I', RESULT_RAM), self._ioctl)
-        return result_word(query(self.fd, GET_CUR, SEL_RAM_WORD, bytes(4), self._ioctl)), start, end
+        for attempt in range(2):
+            query(self.fd, SET_CUR, SEL_ADDRESS, struct.pack('<H', register), self._ioctl)
+            start = time.monotonic() * 1e6
+            query(self.fd, GET_CUR, SEL_VALUE, bytes(2), self._ioctl)
+            end = time.monotonic() * 1e6
+            query(self.fd, SET_CUR, SEL_RAM_POINTER, struct.pack('<I', RESULT_RAM), self._ioctl)
+            value = result_word(query(self.fd, GET_CUR, SEL_RAM_WORD, bytes(4), self._ioctl))
+            # About 1 read in 2 900 comes back 0 when the counts on both sides of it continue
+            # (findings.md): read a 0 again, which a register that is really 0 survives.
+            if value:
+                break
+        return value, start, end
 
     def write(self, register, value):
         if register in OTP_REGISTERS:
@@ -108,6 +114,8 @@ def count_delays(value, start_us, end_us, strobes_us):
     """
     e = (value + 1) % 0x10000
     e += 0x10000 * round((bisect.bisect_right(strobes_us, end_us) - e) / 0x10000)
+    if not 0 <= e <= len(strobes_us):
+        return float('inf'), float('-inf')          # more exposures than strobes, or fewer than none
     lowest = start_us - strobes_us[e] if e < len(strobes_us) else float('-inf')
     highest = end_us - strobes_us[e - 1] if e >= 1 else float('inf')
     return lowest, highest

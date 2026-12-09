@@ -42,8 +42,9 @@ no frame. Still to build: the ROS node in Mongla that publishes the rig (bead m0
    anchor gaps. A firmware `MARK` command puts one longer period into a running stream, so
    a host that restarts mid-stream locks again without stopping the cameras. The mark is
    1.5 periods, 4 ms from one period and from two, so no lost frame can look like it. It
-   restarts both sensors' frame counters, as any irregular trigger interval does (the bridge's
-   doing, not ours to change), and nothing else: the counter check counts from it.
+   restarts both sensors' frame counters, as any trigger off the sensor's frame time does (the
+   AR0234's own timing), and nothing else: the counter check counts from it. The trigger
+   period must stay within about 0.1 ms of the frame time the UVC rate sets.
 4. **Trigger mode is set and checked by the capture**, never assumed: `backlight_compensation=2`,
    manual exposure, the exposure word written after the stream starts. A camera that
    free-runs shows as strobes at its own 8.33 ms with the trigger elsewhere: refused.

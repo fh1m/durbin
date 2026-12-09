@@ -96,6 +96,34 @@ def test_a_read_before_the_first_exposure_bounds_the_delay_from_one_side():
     assert bridge.count_delays(0xFFFF, 1500.0, 1800.0, strobes) == (500.0, float('inf'))
 
 
+def test_a_transfer_that_fails_to_zero_is_read_again():
+    # About 1 in 2 900 reads through the bridge comes back 0 between two counts that continue
+    # (findings.md): the I2C result never reached its RAM. A real 0 survives a second read.
+    class Flaky(FakeBridge):
+        fail = 1
+        def __call__(self, fd, request, arg):
+            unit, selector, code, size, ptr = struct.unpack('<BBBxH2xQ', arg)
+            super().__call__(fd, request, arg)
+            if (code, selector) == (bridge.GET_CUR, 5) and self.fail:
+                self.fail -= 1
+                self.ram[0xF9:0xFB] = bytes(2)
+
+    sensor = bridge.Sensor('/dev/null', ioctl=Flaky({bridge.FRAME_COUNT: 812}), fd=-1)
+    assert sensor.read(bridge.FRAME_COUNT) == 812
+    zero = bridge.Sensor('/dev/null', ioctl=FakeBridge({0x3070: 0}), fd=-1)
+    assert zero.read(0x3070) == 0
+
+
+def test_a_count_past_every_strobe_admits_no_delay():
+    strobes = [1000.0 + 8328 * k for k in range(10)]
+    # 15 counted, but only 10 strobes ever rose: no delay explains it (it crashed the check)
+    low, high = bridge.count_delays(14, strobes[9] + 2000, strobes[9] + 9000, strobes)
+    assert low >= high
+    # nor can a count reach back before the strobes it is taken from
+    low, high = bridge.count_delays(39_999, strobes[9] + 2000, strobes[9] + 9000, strobes)   # wrap reads it as -25 536
+    assert low >= high
+
+
 def test_trigger_mode_is_read_from_the_sensor_itself():
     assert bridge.triggered(0x2958)          # measured with backlight_compensation=2
     assert not bridge.triggered(0x205C)      # measured free-running

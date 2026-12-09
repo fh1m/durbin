@@ -93,6 +93,10 @@ def main():
                          'named, it must come back and lock again, and no pair may join different exposures')
     ap.add_argument('--mark-every', type=float, metavar='S',
                     help='ask the controller for a mark every S seconds, as a returning camera would')
+    ap.add_argument('--mark-gap-us', type=int, metavar='US',
+                    help="the marks' interval, instead of the rig's (to time when a mark restarts the counts)")
+    ap.add_argument('--count-every', type=float, default=COUNT_EVERY_S, metavar='S',
+                    help=f'seconds between counter reads (default {COUNT_EVERY_S})')
     ap.add_argument('--save', help='write the strobe times, frame PTS (no pictures), sensor counter reads, clock minima and inertial lines to this JSON file')
     args = ap.parse_args()
 
@@ -248,7 +252,7 @@ def main():
             if time.monotonic() > next_count:
                 counts.append(sensor_count())
                 reading['burst'] = max(reading['burst'] - 1, 0)
-                next_count = time.monotonic() + (BURST_EVERY_S if reading['burst'] else COUNT_EVERY_S)
+                next_count = time.monotonic() + (BURST_EVERY_S if reading['burst'] else args.count_every)
             if args.drop_left is not None and dropped_at is None and time.monotonic() - begin > args.drop_left:
                 dropped_at = time.monotonic() - begin
                 left_usb = usb_device(devices['L'])
@@ -262,7 +266,7 @@ def main():
                 # A mark restarts both counts (findings.md): read them just before it, so the
                 # exposures no read can vouch for are only the few before the mark's long interval.
                 counts.append(sensor_count())
-                feed.command('write', rig.mark_command)
+                feed.command('write', f'MARK {REQUEST} {args.mark_gap_us}' if args.mark_gap_us else rig.mark_command)
             if args.starve and args.starve[0] < time.monotonic() - begin < args.starve[1]:
                 spin = time.monotonic() + 0.065
                 while time.monotonic() < spin:      # pure Python: holds the interpreter lock, as a busy consumer does
@@ -311,8 +315,8 @@ def main():
         # count steps, and d lies between (read start - strobe e) and (read end - strobe e - 1).
         # Every read of both sensors must admit one d. One exposure missed or added anywhere
         # moves its read's range by a whole period (8.3 ms) and leaves none.
-        # The bridge restarts its sensor's count at any irregular trigger interval, a stream's
-        # anchors or a mark alike (findings.md), so a read counts from its stream's first strobe
+        # The sensor restarts its count at any trigger off its frame time, a stream's anchors or
+        # a mark alike (findings.md), so a read counts from its stream's first strobe
         # or from MARK_RECOUNT strobes before a mark's long interval, whichever it fits: the starts are hundreds of
         # strobes apart, so the choice cannot hide one missed exposure. A camera's own return
         # restarts it at no strobe: its reads until the next start are not counted.
@@ -326,8 +330,8 @@ def main():
             t0, t1 = host_clock.controller_us(start), host_clock.controller_us(end)
             first = stream_starts[side][stream]
             last = stream_starts[side][stream + 1] if stream + 1 < len(stream_starts[side]) else len(strobes[side])
-            # The bridge resets the count inside the mark's long interval, once the regular
-            # strobe fails to come: a read that ends after that moment may show the new count.
+            # The sensor resets the count inside the mark's long interval, once its frame time
+            # runs out with no trigger: a read that ends after that moment may show the new count.
             gaps = [bisect.bisect_left(strobes[side], m, first, last) for m in marks if strobes[side][first] < m]
             starts = [first] + [g - MARK_RECOUNT for g in gaps
                                 if 0 < g and strobes[side][g - 1] + args.period_us < t1]

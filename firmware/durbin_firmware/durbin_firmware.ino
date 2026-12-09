@@ -51,7 +51,53 @@ static unsigned streamPeriodUs;
 static uint32_t streamTxDrops;
 static uint64_t streamLeaseUntil, streamStopRequestedAt, lastTriggerFallUs;
 static bool streamPriming;
-static rmt_data_t streamPulse;
+// One loop of the stream. Some of its pulses are 1 us longer, so the mean period
+// can be set in steps of 1/64 us: the cameras' own frame is not a whole number of
+// microseconds, and a trigger that is slightly short of it re-times them (findings.md).
+constexpr unsigned StreamLoop = 64;
+static rmt_data_t streamPulse[StreamLoop];
+// The lock. In the kept-running regime the delay from trigger to exposure drifts
+// with the difference between our period and the cameras' frame. Given two
+// fractions that bracket that frame, the stream switches between them to hold the
+// delay inside a band, so the cameras never re-time themselves.
+constexpr int64_t LockLowUs = 1150, LockHighUs = 1400;
+static unsigned streamHigh, streamExtra, lockSlow, lockFast;
+static bool lockEnabled;
+static uint64_t lastTriggerRiseTime;
+static int64_t lastDelayUs = -1;
+// The looping pattern lives in the pulse generator's own memory, 48 words a block.
+// The lock rewrites single words of it in place, so the train never stops: handing
+// the generator a new pattern leaves one 36 ms hole and a lost exposure (findings.md).
+extern "C" volatile uint32_t RMTMEM;
+static volatile uint32_t* lockMemory;
+
+// Find our pattern in the generator's memory; refuse to touch anything that is not it.
+bool findStreamMemory() {
+  for (unsigned channel = 0; channel + 2 <= 4; ++channel) {
+    volatile uint32_t* words = &RMTMEM + channel * 48;
+    bool same = true;
+    for (unsigned index = 0; same && index < StreamLoop; ++index)
+      same = words[index] == streamPulse[index].val;
+    if (same) {
+      lockMemory = words;
+      return true;
+    }
+  }
+  lockMemory = nullptr;
+  return false;
+}
+
+void buildStreamLoop(unsigned period, unsigned high, unsigned extra) {
+  for (unsigned index = 0; index < StreamLoop; ++index) {
+    // Spread the longer pulses evenly through the loop.
+    const bool longer = (index + 1) * extra / StreamLoop != index * extra / StreamLoop;
+    streamPulse[index] = {};
+    streamPulse[index].level0 = 1;
+    streamPulse[index].duration0 = high;
+    streamPulse[index].duration1 = period - high + longer;
+  }
+  streamExtra = extra;
+}
 struct ImuIrq {
   uint64_t timeUs;
   uint32_t sequence;
@@ -365,7 +411,7 @@ void command() {
     portENTER_CRITICAL(&imuInterruptLock);
     const unsigned highWater = irqHighWater, missed = irqDrops;
     portEXIT_CRITICAL(&imuInterruptLock);
-    snprintf(fields, sizeof fields, "1,1.3.0,RMT+MCPWM+IMURAW+IMUT,%u,%u,%u,%u,%u,%u",
+    snprintf(fields, sizeof fields, "1,1.6.0,RMT+MCPWM+IMURAW+IMUT,%u,%u,%u,%u,%u,%u",
              siPeriodUs, rawPeriodUs, highWater, missed, imuReadErrors, imuAuxDrops);
     emit("MANIFEST", fields);
     return;
@@ -414,9 +460,13 @@ void command() {
     return;
   }
   parsed = 0;
-  if (sscanf(input, "STREAM %u %u %u%n", &request, &period, &high, &parsed) == 3 &&
+  unsigned extra = 0;
+  lockFast = 0;
+  if ((sscanf(input, "STREAM %u %u %u %u %u%n", &request, &period, &high, &extra, &lockFast, &parsed) == 5 ||
+       (lockFast = 0, sscanf(input, "STREAM %u %u %u %u%n", &request, &period, &high, &extra, &parsed) == 4) ||
+       (extra = 0, sscanf(input, "STREAM %u %u %u%n", &request, &period, &high, &parsed) == 3)) &&
       input[parsed] == '\0') {
-    if (!triggerReady || shotActive || !rmtTransmitCompleted(TriggerPin) || edgeDrops ||
+    if (extra >= StreamLoop || lockFast >= StreamLoop || !triggerReady || shotActive || !rmtTransmitCompleted(TriggerPin) || edgeDrops ||
         period < 8200 || period > 35000 || period - high > 32767 || high < 3000 || high > 5000) {
       emit("ERROR", "stream_unavailable");
       return;
@@ -427,10 +477,12 @@ void command() {
       pulses[index].duration0 = high;
       pulses[index].duration1 = AnchorPeriodUs-high;
     }
-    streamPulse = {};
-    streamPulse.level0 = 1;
-    streamPulse.duration0 = high;
-    streamPulse.duration1 = period-high;
+    buildStreamLoop(period, high, extra);
+    streamHigh = high;
+    lockEnabled = lockFast > extra;
+    lockSlow = extra;
+    lastDelayUs = -1;
+    lockMemory = nullptr;
     if (!rmtWriteAsync(TriggerPin, pulses, 2)) {
       emit("ERROR", "rmt_write");
       return;
@@ -561,6 +613,11 @@ void loop() {
   for (unsigned budget = 0; edges && budget < 24 && xQueueReceive(edges, &edge, 0) == pdTRUE; ++budget) {
     if (edge.channel == 'T' && !edge.high)
       lastTriggerFallUs = edge.serviceUs;
+    if (edge.channel == 'T' && edge.high)
+      lastTriggerRiseTime = edgeTime(edge);
+    else if (edge.channel == 'L' && !edge.high && lastTriggerRiseTime &&
+             edgeTime(edge) - lastTriggerRiseTime < streamPeriodUs)
+      lastDelayUs = edgeTime(edge) - lastTriggerRiseTime;
     char fields[80];
     snprintf(fields, sizeof fields, "%c,%d,%" PRIu64 ",%" PRIu32,
              edge.channel, edge.high, edgeTime(edge), edge.ticks);
@@ -572,11 +629,28 @@ void loop() {
       streamStopRequestedAt = now;
     if (streamPriming && rmtTransmitCompleted(TriggerPin)) {
       streamPriming = false;
-      if (streamStopRequestedAt || !rmtWriteLooping(TriggerPin, &streamPulse, 1)) {
+      if (streamStopRequestedAt || !rmtWriteLooping(TriggerPin, streamPulse, StreamLoop)) {
         if (!streamStopRequestedAt)
           emit("ERROR", "rmt_write");
         streamLeaseUntil = 0;
         runDoneAfterUs = now + FinalPulseSettleUs;
+      }
+    } else if (!streamPriming && !streamStopRequestedAt && lockEnabled && lastDelayUs >= 0) {
+      // A longer period lets the delay fall; a shorter one lets it climb.
+      const unsigned wanted = lastDelayUs > LockHighUs ? lockFast : lastDelayUs < LockLowUs ? lockSlow : streamExtra;
+      if (wanted != streamExtra) {
+        if (!lockMemory && !findStreamMemory()) {
+          lockEnabled = false;
+          emit("ERROR", "lock_memory");
+        } else {
+          buildStreamLoop(streamPeriodUs, streamHigh, wanted);
+          for (unsigned index = 0; index < StreamLoop; ++index)
+            if (lockMemory[index] != streamPulse[index].val)
+              lockMemory[index] = streamPulse[index].val;
+          char fields[32];
+          snprintf(fields, sizeof fields, "lock,%u,%lld", wanted, (long long)lastDelayUs);
+          emit("EVENT", fields);
+        }
       }
     } else if (!streamPriming && streamStopRequestedAt &&
                ((lastTriggerFallUs && now-lastTriggerFallUs < 2000 && !digitalRead(LoopbackPin)) ||

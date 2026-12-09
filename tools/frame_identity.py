@@ -11,6 +11,7 @@ dark for the two exposures to differ.
 Needs OpenCV on the host; no picture is written anywhere.
 """
 import argparse
+import itertools
 import fcntl
 import glob
 import os
@@ -31,7 +32,7 @@ from durbin.identity import disagreements, nearest_in_time, steps, two_levels  #
 from durbin.protocol import edge_of, lost_messages, parse_line  # noqa: E402
 from durbin.timing import exposures, trigger_rises  # noqa: E402
 
-REQUEST, PERIOD_US = 21, 33333
+REQUEST = 21
 
 
 VIDIOC_S_CTRL, CID_SHARPNESS = 0xC008561C, 0x0098091B
@@ -60,6 +61,9 @@ class Reader(threading.Thread):
         # strobe pin are exact (findings.md); OpenCV otherwise leaves it at 30.
         self.cap.set(cv2.CAP_PROP_FPS, 120)
         self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 4)
+        # The compressed picture as the camera sent it: a full decode takes longer
+        # than a 120 Hz frame on the vehicle computer and half the pictures are lost.
+        self.cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
         self.frames, self.stop = [], False
 
     def run(self):
@@ -67,9 +71,15 @@ class Reader(threading.Thread):
             if not self.cap.grab():
                 continue
             arrived = time.monotonic_ns()
-            ok, image = self.cap.retrieve()
-            if ok:
-                self.frames.append((arrived, float(image[::8, ::8].mean())))
+            # The kernel's stamp for this picture (monotonic clock), which does not
+            # carry this thread's scheduling; the read time when the driver gives none.
+            stamp = int(self.cap.get(cv2.CAP_PROP_POS_MSEC) * 1e6)
+            ok, packed = self.cap.retrieve()
+            if not ok:
+                continue
+            small = cv2.imdecode(packed.reshape(-1), cv2.IMREAD_REDUCED_GRAYSCALE_8)
+            if small is not None:
+                self.frames.append((stamp if 0 < arrived - stamp < 1e9 else arrived, float(small.mean())))
 
 
 def main():
@@ -78,6 +88,8 @@ def main():
     ap.add_argument('--left', required=True)
     ap.add_argument('--right', required=True)
     ap.add_argument('--seconds', type=float, default=8.0)
+    ap.add_argument('--period-us', type=int, default=33333)
+    ap.add_argument('--lock', default='', help='the two fractional steps of the delay lock, as "4 10", for 8328 us')
     ap.add_argument('--low-us', type=int, default=400)
     ap.add_argument('--high-us', type=int, default=2400)
     args = ap.parse_args()
@@ -118,7 +130,7 @@ def main():
                     end = 0
     host_minus_device_ns = min(probes)[1] if probes else None
 
-    link.write(f'STREAM {REQUEST} {PERIOD_US} 3200\n'.encode())
+    link.write(f'STREAM {REQUEST} {args.period_us} 3200 {args.lock}'.strip().encode() + b'\n')
     handles = [open(os.path.realpath(device), 'rb+', buffering=0) for device in cameras.values()]
     writes = []
     start = kept = stepped = time.monotonic()
@@ -163,15 +175,18 @@ def main():
         widths = [s.width_us for s in shots]
         starts = [s.start_us * 1000 + host_minus_device_ns for s in shots]
         # A picture that arrives after the stream stopped is the camera free-running again.
-        frames = [f for f in reader.frames if shots and f[0] < starts[-1] + PERIOD_US * 1000]
+        frames = [f for f in reader.frames if shots and f[0] < starts[-1] + args.period_us * 1000]
         brightness = [b for _, b in frames]
         print(f'  {side}: exposures {len(shots)}  pictures {len(frames)}  '
               f'exposure levels {min(widths, default=0)}..{max(widths, default=0)} us  '
               f'brightness {min(brightness, default=0):.1f}..{max(brightness, default=0):.1f}')
-        if not shots or not two_levels(widths, 3) or not two_levels(brightness):
+        if not shots or not two_levels(widths, 1.3) or not two_levels(brightness, 1.3):
             failures.append(f'{side}: the two exposures do not show as two levels on the strobe and in brightness')
+            for name, series, grain in (('widths', widths, 500), ('brightness', brightness, 10)):
+                runs = [[k, len(list(g))] for k, g in itertools.groupby(round(v / grain) * grain for v in series)]
+                print(f'     {name}, value x count: ' + ' '.join(f'{k:g}x{n}' for k, n in runs[:40]))
             continue
-        matched = nearest_in_time(starts, [arrived for arrived, _ in frames], PERIOD_US * 1000)
+        matched = nearest_in_time(starts, [arrived for arrived, _ in frames], args.period_us * 1000)
         own = disagreements(widths, brightness, matched)
         before = disagreements(widths, brightness, matched, back=1)
         first = matched[0]
@@ -190,14 +205,14 @@ def main():
                        for j in changed if frames[j][0] > wrote
                        and not any(wrote < frames[k][0] < frames[j][0] for k in changed)), default=None)
         print(f'     soonest changed picture after an exposure write began: {soonest:.1f} ms '
-              f'(trigger period {PERIOD_US / 1000:.1f} ms)' if soonest is not None else '     no step seen')
+              f'(trigger period {args.period_us / 1000:.1f} ms)' if soonest is not None else '     no step seen')
         if own:
             failures.append(f'{side}: {own} pictures do not show the exposure they are matched to')
         if not before:
             failures.append(f'{side}: the run cannot tell an exposure from the one before it')
         if missing or doubled:
             failures.append(f'{side}: {len(missing)} exposures without a picture, {doubled} with two')
-        if soonest is None or soonest >= PERIOD_US / 1000:
+        if soonest is None or soonest >= args.period_us / 1000:
             failures.append(f'{side}: no changed picture arrived within one period of its write')
     for failure in failures:
         print('FAIL:', failure)

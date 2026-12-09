@@ -8,11 +8,19 @@ and exposure number.
 """
 
 
+def _middle(values):
+    """Halfway between the two levels, taken from the tenth and ninetieth
+    percentiles so a few stray values at either end do not move it."""
+    ordered = sorted(values)
+    edge = len(ordered) // 10
+    return (ordered[edge] + ordered[-1 - edge]) / 2
+
+
 def steps(values):
     """Indices where the series crosses from one of its two levels to the other."""
     if len(values) < 2:
         return []
-    middle = (min(values) + max(values)) / 2
+    middle = _middle(values)
     high = [v > middle for v in values]
     return [i for i in range(1, len(high)) if high[i] != high[i - 1]]
 
@@ -21,7 +29,7 @@ def two_levels(values, least_ratio=1.5):
     """True when the series really has two levels, so that a step means something."""
     if not values:
         return False
-    middle = (min(values) + max(values)) / 2
+    middle = _middle(values)
     low = [v for v in values if v <= middle]
     top = [v for v in values if v > middle]
     if not low or not top:

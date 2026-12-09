@@ -74,14 +74,47 @@ def test_mismatched_names_only_the_registers_that_differ():
     assert bridge.mismatched(left, left) == {}
 
 
-def test_the_counter_is_counted_across_its_wrap_and_absent_when_the_sensor_is_off():
-    assert bridge.exposures_between(10, 250) == 240
-    assert bridge.exposures_between(65500, 34) == 70       # measured: a 600 s run wraps once
-    assert bridge.exposures_between(0xFFFF, 250) is None
-    assert bridge.exposures_between(250, 0xFFFF) is None
+def test_a_counter_read_bounds_the_delay_from_strobe_to_count():
+    strobes = [1000.0 + 8328 * k for k in range(100)]
+    # 10 counted (value 9), read by a transfer from 2 ms to 9 ms after strobe 11's rise
+    low, high = bridge.count_delays(9, strobes[11] + 2000, strobes[11] + 9000, strobes)
+    assert (low, high) == (strobes[11] + 2000 - strobes[10], strobes[11] + 9000 - strobes[9])
+    # one exposure missed: the same read admits only delays a whole period longer
+    missed = bridge.count_delays(8, strobes[11] + 2000, strobes[11] + 9000, strobes)
+    assert missed == (low + 8328, high + 8328)
+
+
+def test_the_count_is_taken_across_its_16_bit_wrap():
+    strobes = [8328.0 * k for k in range(70_000)]          # 583 s: the counter wrapped once
+    read = strobes[66_000] + 3000
+    low, high = bridge.count_delays((66_000 - 3) % 0x10000, read, read + 7000, strobes)
+    assert low <= 2 * 8328 + 3000 <= high                  # it counted up to strobe 65 997
+
+
+def test_a_read_before_the_first_exposure_bounds_the_delay_from_one_side():
+    strobes = [1000.0, 9328.0]
+    assert bridge.count_delays(0xFFFF, 1500.0, 1800.0, strobes) == (500.0, float('inf'))
 
 
 def test_trigger_mode_is_read_from_the_sensor_itself():
     assert bridge.triggered(0x2958)          # measured with backlight_compensation=2
     assert not bridge.triggered(0x205C)      # measured free-running
     assert not bridge.triggered(0x2958 | bridge.STREAM_BIT)
+
+
+def test_a_timed_read_brackets_the_transfer_that_reads_the_sensor_and_no_other():
+    import time
+
+    class Slow(FakeBridge):
+        def __call__(self, fd, request, arg):
+            unit, selector, code, size, ptr = struct.unpack('<BBBxH2xQ', arg)
+            time.sleep(0.02)                       # every transfer is slow, as on the bus
+            if (code, selector) == (bridge.GET_CUR, 5):
+                self.read_at = time.monotonic() * 1e6
+            super().__call__(fd, request, arg)
+            time.sleep(0.02)
+
+    fake = Slow({bridge.FRAME_COUNT: 812})
+    value, start, end = bridge.Sensor('/dev/null', ioctl=fake, fd=-1).read_timed(bridge.FRAME_COUNT)
+    assert value == 812
+    assert start <= fake.read_at <= end and end - start < 60_000     # one transfer, not four

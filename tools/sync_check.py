@@ -27,21 +27,24 @@ from pathlib import Path
 import serial
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from durbin.bridge import FRAME_COUNT, NO_FRAME, RESET_REGISTER, Sensor, exposures_between, mismatched, triggered  # noqa: E402
+from durbin.bridge import FRAME_COUNT, RESET_REGISTER, Sensor, count_delays, mismatched, triggered  # noqa: E402
 from durbin.capture import PTS_TICKS_PER_US, Camera  # noqa: E402
 from durbin.cleanup import on_exit  # noqa: E402
+from durbin.clock import ClockMap  # noqa: E402
 from durbin.feed import CaptureProcess  # noqa: E402
 from durbin.inertial import Inertial  # noqa: E402
 from durbin.link import Link  # noqa: E402
 from durbin.protocol import edge_of, lost_messages  # noqa: E402
-from durbin.stereo import StereoSync  # noqa: E402
+from durbin.rig import REQUEST, Rig, Sample  # noqa: E402
+from durbin.stereo import Pair  # noqa: E402
 from durbin.sync import FrameClock, pair, unwrap32  # noqa: E402
 
-REQUEST = 61
 CID_SHARPNESS = 0x0098091B       # the exact exposure word, in microseconds (findings.md)
 RESIDUAL_BAR_US = 5.0
-COUNT_EVERY_S = 5.0              # well inside the 16-bit counter's 546 s wrap at 120 Hz
-COUNT_BAR = 3                    # sensor-counted exposures against strobes: one 22 ms register read either side
+IMU_CLOCK_BAR_US = 500.0         # controller sample time against the sensor's own clock; measured worst 208 us
+IMU_RAW = 'IMUCFG 5000 10000'    # the fused reports as before, plus raw reports carrying the sensor's clock
+IMU_PLAIN = 'IMUCFG 5000 0'
+COUNT_EVERY_S = 1.0              # many reads at many phases: what narrows the delay (findings.md)
 LOCK_FRAMES = 60
 
 
@@ -80,7 +83,7 @@ def main():
     ap.add_argument('--drop-left', type=float, default=None, metavar='AT_S',
                     help='take the left camera off the bus for a second at this time: its lost frames must be '
                          'named, it must come back and lock again, and no pair may join different exposures')
-    ap.add_argument('--save', help='write the strobe times and frame PTS (no pictures) to this JSON file')
+    ap.add_argument('--save', help='write the strobe times, frame PTS (no pictures), sensor counter reads, clock minima and inertial lines to this JSON file')
     args = ap.parse_args()
 
     devices = {'L': args.left, 'R': args.right}
@@ -111,15 +114,16 @@ def main():
     link = Link(lambda: serial.Serial(port, 115200, timeout=0))
     time.sleep(0.5)
     link.poll()
+    link.write(IMU_RAW)          # volatile: the next IMUCFG or a reset undoes it
+    imu_config = []
     feed = CaptureProcess(link, cameras, reopen={side: (lambda d=device: bring_up(d)) for side, device in devices.items()})
     lock_steps = [int(v) for v in args.lock.split()]
-    feed.command('stream', REQUEST, args.period_us, 3200, *lock_steps)
 
-    # The live pairer runs beside the recording; the offline check below must agree with it.
-    # The devices are read by a process of their own (durbin.feed): this loop may fall behind, the USB links may not.
+    # The rig (durbin.rig) is what a consumer runs; the offline check below records the same items
+    # through a proxy of the feed and must agree with it. The devices are read by a process of their
+    # own (durbin.feed): this loop may fall behind, the USB links may not.
     strobes, frames = {'L': [], 'R': []}, {'L': [], 'R': []}
-    live, live_pairs, relocks = StereoSync(), [], 0
-    restarts_seen = 0
+    live_pairs, handed = [], {}
     hidden = {args.discard, args.hide_from_live} - {None}
     inertial, numbered, said = Inertial(), [], []
     # A camera back from the bus restarts its clock, so the offline check locks it again from the
@@ -129,69 +133,93 @@ def main():
     # starts with the same anchors, which made a lock over all of them ambiguous.
     segments, camera_events, returning = {'L': [[0, None, 0]], 'R': [[0, None, 0]]}, [], set()
     stream_starts = {'L': [], 'R': []}
-    streamed = acknowledged = False
+    acknowledged = False
+    counting = True
 
     begin = time.monotonic()
+    host_clock = ClockMap()
 
-    def handle(item):
-        nonlocal live_pairs, restarts_seen, streamed
+    def record(item):
+        """Everything the feed delivers, for the offline check; True if the rig may see it too."""
+        nonlocal acknowledged
         if item[0] == 'record':
             record = item[1]
-            nonlocal acknowledged
+            if record.kind == 'IMUCFG':
+                imu_config.append(record.fields)
             # Lines from before this run are still in the pipe; count from our own acknowledgement.
             acknowledged = acknowledged or (record.kind == 'ACK' and record.fields[:1] == (str(REQUEST),))
-            if acknowledged:
+            if acknowledged and counting:
                 inertial.record(record)
                 numbered.append(record)
                 if record.kind in ('EVENT', 'ERROR', 'ACK'):
                     said.append((round(time.monotonic() - begin, 2), record.kind, *record.fields))
             if record.kind == 'ACK' and record.fields[:2] == (str(REQUEST), '0'):
-                # A new stream on the same controller clock keeps the lock; only the first
-                # stream, or one after the controller rebooted, starts the pairer over.
-                if not streamed or feed.stats['restarts'] != restarts_seen:
-                    live.start()
-                else:
-                    live.restream()
-                streamed, restarts_seen = True, feed.stats['restarts']
                 for side in stream_starts:
                     stream_starts[side].append(len(strobes[side]))
                 for side in returning:
                     segments[side].append([len(frames[side]), None, len(stream_starts[side]) - 1])
                 returning.clear()
             edge = edge_of(record)
+            if edge and acknowledged:      # a line left from an earlier run is read late
+                host_clock.add(item[2], edge.time_us)
             if edge and edge.high and edge.channel in strobes:
                 strobes[edge.channel].append(float(edge.time_us))
-                live_pairs += live.strobe(edge.channel, edge.time_us)
         elif item[0] == 'camera':
             camera_events.append(item[1:3])
             if item[2] == 'back':
-                # Its clock may have restarted: that side alone locks again, on a new stream's anchors.
                 if segments[item[1]][-1][1] is None:
                     segments[item[1]][-1][1] = len(frames[item[1]])
                 returning.add(item[1])
-                live.reset(item[1])
                 sensors[item[1]].close()
                 sensors[item[1]] = Sensor(devices[item[1]])
-                feed.command('stop')
-                feed.command('stream', REQUEST, args.period_us, 3200, *lock_steps)
-        else:
-            _, side, sequence, pts, _ = item
-            frames[side].append((sequence, pts))
-            if not (side == 'L' and len(frames['L']) - 1 in hidden):
-                live_pairs += live.frame(side, pts)
+        elif item[0] == 'frame':
+            side = item[1]
+            frames[side].append((item[2], item[3]))
+            return not (side == 'L' and len(frames['L']) - 1 in hidden)
+        return True
+
+    class Recorded:
+        """The feed as the rig sees it: every item recorded first, a hidden frame withheld."""
+        stats = property(lambda self: feed.stats)
+        taken = 0
+
+        def take(self, timeout=0.01):
+            items = feed.take(timeout=timeout)
+            self.taken = len(items)
+            return [item for item in items if record(item)]
+
+        def command(self, *call):
+            feed.command(*call)
+
+    recorded = Recorded()
+    rig = Rig(recorded, args.period_us, 3200, lock_steps)
+
+    def handle(out):
+        for got in out:
+            if isinstance(got, Pair):
+                live_pairs.append(round(got.time_us))      # not the pair: it holds both images
+            elif isinstance(got, Sample):
+                handed[got.kind] = handed.get(got.kind, 0) + 1
 
     def sensor_count():
-        for item in feed.take(timeout=0.001):
-            handle(item)
-        def count(side):
+        """Each sensor's frame counter, with the instant it was read and the stream it belongs to.
+
+        The strobes this process has taken by then can lag the read by a second when it is busy
+        (a camera relocking: findings.md), so the read is not compared with them. It is placed
+        on the controller clock instead, and compared later with the strobes risen before it.
+        """
+        out = {}
+        for side in sensors:
             try:
-                return sensors[side].read(FRAME_COUNT)
-            except OSError:          # the camera is off the bus: no count, which the check names
-                return NO_FRAME
-        return {side: (count(side), len(strobes[side])) for side in sensors}
+                value, start, end = sensors[side].read_timed(FRAME_COUNT)
+            except OSError:          # the camera is off the bus: no count
+                value = start = end = None
+            out[side] = (value, start, end, len(stream_starts[side]) - 1)
+        return out
 
     end = begin + args.seconds
     counts, dropped_at = [], None
+    rig.start()
     try:
         while time.monotonic() < end:
             if time.monotonic() - begin > 2.0 + COUNT_EVERY_S * len(counts):
@@ -208,23 +236,20 @@ def main():
                 spin = time.monotonic() + 0.065
                 while time.monotonic() < spin:      # pure Python: holds the interpreter lock, as a busy consumer does
                     pass
-            for item in feed.take(timeout=0.002):
-                handle(item)
-            if live.lock_failed:
-                relocks += 1
-                live.lock_failed = False
-                feed.command('stop')
-                feed.command('stream', REQUEST, args.period_us, 3200, *lock_steps)
+            handle(rig.poll(timeout=0.002))
         counts.append(sensor_count())
-        feed.command('stop')
+        rig.stop()
         drain = time.monotonic() + 0.3
         while time.monotonic() < drain:
-            for item in feed.take(timeout=0.01):
-                handle(item)
+            handle(rig.poll(timeout=0.01))
+        time.sleep(0.2)                    # the stream's DONE, after which IMUCFG is accepted
+        counting = False                   # the restore restarts the sensor's reports
+        feed.command('write', IMU_PLAIN)
+        time.sleep(0.3)
+        handle(rig.poll(timeout=0.01))
     finally:
         feed.close()
-    for item in feed.take(timeout=0.001):
-        handle(item)
+    handle(rig.poll(timeout=0.001))
     for camera in cameras.values():
         try:
             camera.close()      # the parent's copies; a camera that left the bus is already gone
@@ -232,7 +257,9 @@ def main():
             pass
 
     if args.save:
-        Path(args.save).write_text(json.dumps({'strobes': strobes, 'frames': frames}))
+        Path(args.save).write_text(json.dumps({'strobes': strobes, 'frames': frames, 'counts': counts,
+                                               'stream_starts': stream_starts, 'clock': list(host_clock._low.values()),
+                                               'inertial': [(r.kind, r.fields) for r in numbered if r.kind in ('IMU', 'IMURAW', 'IMUT')]}))
     if args.discard is not None and args.discard < len(frames['L']):
         del frames['L'][args.discard]
     failures, placed = [], {}
@@ -242,27 +269,35 @@ def main():
     print(f'  sensors: configured registers {"identical" if not differ else "DIFFER " + str({hex(r): v for r, v in differ.items()})}')
     if differ:
         failures.append(f'the two sensors are set differently: {sorted(hex(r) for r in differ)}')
+    delays = {}                                   # each sensor's reads, then its delay's bounds
     for side in ('L', 'R'):
         if len(counts) < 2:
             failures.append('the run ended before the sensors were counted')
             break
-        exposed = sent = 0
-        disagree = []
-        for a, b in zip(counts, counts[1:]):
-            step = exposures_between(a[side][0], b[side][0])
-            strobed = b[side][1] - a[side][1]
-            if step is None or abs(step - strobed) > COUNT_BAR:
-                disagree.append((step, strobed))
-            else:
-                exposed, sent = exposed + step, sent + strobed
-        print(f'  {side}: the sensor counted {exposed} exposures while the controller sent {sent} strobes, '
-              f'in {len(counts) - 1} reads; {len(disagree)} disagreed')
-        if disagree and any(e[1] == 'back' for e in camera_events) and len(disagree) <= 2:
-            # Measured: the camera that came back restarts its sensor, and the other one's sensor
-            # restarted at the same moment while its clock and every frame held (findings.md).
-            print(f'  {side}: the counter restarted when a camera came back, reported not failed: {disagree}')
-        elif disagree:
-            failures.append(f'{side}: the sensor counted exposures the strobes do not explain (counted, sent): {disagree[:5]}')
+        # The bridge restarts its sensor at every new stream (measured: any pause, even 50 ms),
+        # from 0xFFFF, so a read counts the exposures of its own stream. Each read says the
+        # sensor had counted e strobes of its stream: so some fixed delay d after a strobe, the
+        # count steps, and d lies between (read start - strobe e) and (read end - strobe e - 1).
+        # Every read of both sensors must admit one d. One exposure missed or added anywhere
+        # moves its read's range by a whole period (8.3 ms) and leaves none.
+        missing, delay = 0, [0, float('-inf'), float('inf')]
+        delays[side] = delay
+        for value, start, end, stream in (read[side] for read in counts):
+            if value is None or stream < 0:
+                missing += 1
+                continue
+            t0, t1 = host_clock.controller_us(start), host_clock.controller_us(end)
+            first = stream_starts[side][stream]
+            last = stream_starts[side][stream + 1] if stream + 1 < len(stream_starts[side]) else len(strobes[side])
+            low, high = count_delays(value, t0, t1, strobes[side][first:last])
+            delay[0], delay[1], delay[2] = delay[0] + 1, max(delay[1], low), min(delay[2], high)
+        disagree = delay[0] and delay[1] >= delay[2]
+        print(f'  {side}: sensor counter: {delay[0]} reads, {missing} with the camera off the bus; one delay from '
+              f'strobe to count fits them all: {"none" if disagree else f"{delay[1]:.0f} to {delay[2]:.0f} us"}')
+        if disagree:
+            failures.append(f'{side}: no single delay from strobe to count explains every sensor read: an exposure was missed or added')
+    if len(delays) == 2 and max(d[1] for d in delays.values()) >= min(d[2] for d in delays.values()):
+        failures.append('the two sensors count their exposures at different delays from the strobe')
     for side, value in modes.items():
         if not triggered(value):
             failures.append(f'{side}: the sensor is not waiting for its trigger (0x301A = {value:#06x})')
@@ -271,14 +306,30 @@ def main():
     for sensor in sensors.values():
         sensor.close()
     lost_lines = lost_messages(numbered)
-    period = {}
     for name, c in sorted(inertial.channels.items()):
-        period[name] = (c.last_us - c.first_us) / max(1, c.samples - 1)
         print(f'  inertial {name}: {c.samples} samples, {c.rate_hz:.1f} Hz, skipped {c.breaks}, '
-              f'backwards {c.backwards}, longest gap {c.longest_gap_us} us')
-        if c.breaks or c.backwards or c.longest_gap_us > 3 * period[name]:
+              f'backwards {c.backwards}{" " + str(c.steps_back) if c.steps_back else ""}, repeated {c.repeated}, '
+              f'longest gap {c.longest_gap_us} us (the sensor\'s own schedule; a lost sample breaks the sequence)')
+        if c.breaks or c.worst_back_us > IMU_CLOCK_BAR_US:
             failures.append(f'inertial {name}: {c.breaks} skipped, {c.backwards} backwards, '
-                            f'longest gap {c.longest_gap_us} us')
+                            f'worst step back {c.worst_back_us} us')
+    print(f'  inertial raw reports, set and restored: {imu_config}')
+    if [c[:1] for c in imu_config] != [('readback',), ('readback',)]:
+        failures.append(f'inertial raw reports not both set and restored, read back: {imu_config}')
+    for name in sorted(inertial.channels):
+        fit = inertial.clocks.get(name) and inertial.clocks[name].fit()
+        if not fit:
+            failures.append(f'inertial {name}: no raw report to check its times against the sensor clock')
+            continue
+        raw = inertial.clocks[name]
+        raw_period = raw.points[-1][0] / (len(raw.points) - 1)
+        print(f'  inertial {name}: controller time against the sensor clock, rate {fit[0]:.6f}, '
+              f'worst {fit[1]:.0f} us over {len(raw.points)} raw reports; on the sensor clock, '
+              f'longest gap {raw.longest_gap_us()} us at {raw_period:.0f} us')
+        if raw.longest_gap_us() > 3 * raw_period:
+            failures.append(f'inertial {name}: the sensor itself went {raw.longest_gap_us()} us without a sample')
+        if fit[1] > IMU_CLOCK_BAR_US:
+            failures.append(f'inertial {name}: a time {fit[1]:.0f} us off the sensor clock, over the {IMU_CLOCK_BAR_US:.0f} us bar')
     if not inertial.channels:
         failures.append('no inertial sample during the run')
     print(f'  controller lines lost on the link: {lost_lines}')
@@ -332,9 +383,11 @@ def main():
     if wrong:
         failures.append(f'{wrong} pairs joined different exposures')
     offline = [round(lf.time_us) for lf, _ in pairs]
-    online = [round(p.time_us) for p in live_pairs]
-    print(f'  live: {len(online)} pairs, lost {live.lost}, unpaired {live.unpaired}, '
-          f'streams asked again for a lock {relocks}; the same exposures as offline: {online == offline[:len(online)]}')
+    online = live_pairs
+    relocks = rig.relocks
+    print(f'  live: {len(online)} pairs, lost {rig.sync.lost}, unpaired {rig.sync.unpaired}, '
+          f'streams asked again for a lock {relocks}; the same exposures as offline: {online == offline[:len(online)]}; '
+          f'inertial samples handed over {handed}')
     if args.hide_from_live is not None:
         if relocks != 1 or len(online) < len(offline) - 2 * 120:
             failures.append(f'the live pairer did not recover from a hidden frame: {relocks} re-asks, {len(online)} pairs')

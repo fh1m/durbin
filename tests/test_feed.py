@@ -200,3 +200,56 @@ def test_a_reopen_that_breaks_is_reported_never_silent():
     feed = Feed(FakeLink(), {'L': DroppingCamera(fail_after=5)}, reopen={'L': reopen}, retry_s=0.01)
     got = run(feed, 0.1)
     assert [item[1:3] for item in got if item[0] == 'camera'] == [('L', 'lost'), ('L', 'failed')]
+
+
+ORPHAN = '''
+import sys, time
+sys.path.insert(0, %r)
+sys.path.insert(0, %r)
+from test_feed import FakeCamera, FakeLink
+from durbin.feed import CaptureProcess
+feed = CaptureProcess(FakeLink(), {'L': FakeCamera()})
+print(feed._child.pid, flush=True)
+time.sleep(60)
+'''
+
+
+def test_the_capture_process_ends_when_its_parent_is_killed():
+    # Measured on Kutum: a killed run left its capture child holding all four video nodes,
+    # so the next run could not open the cameras (EBUSY).
+    import os
+    import signal
+    import subprocess
+    import sys
+    from pathlib import Path
+    here = Path(__file__).resolve().parent
+    parent = subprocess.Popen([sys.executable, '-c', ORPHAN % (str(here.parent), str(here))],
+                              stdout=subprocess.PIPE, text=True)
+    child = int(parent.stdout.readline())
+    parent.send_signal(signal.SIGKILL)
+    parent.wait()
+    deadline = time.monotonic() + 3.0
+    alive = True
+    while alive and time.monotonic() < deadline:
+        try:
+            os.kill(child, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            alive = False
+    if alive:
+        os.kill(child, signal.SIGKILL)
+    assert not alive, 'the capture process outlived its parent'
+
+
+def test_each_record_carries_the_host_time_it_arrived_not_the_time_it_was_taken():
+    # Measured on Kutum: stamped when the consumer took them, controller lines placed a
+    # sensor read up to a second wrong once the consumer fell behind.
+    feed = CaptureProcess(FakeLink(), {'L': FakeCamera()})
+    try:
+        time.sleep(0.5)                       # the consumer is away
+        taken_at = time.monotonic() * 1e6
+        records = [item for item in feed.take(timeout=0.05) if item[0] == 'record']
+    finally:
+        feed.close()
+    assert records and taken_at - records[0][2] > 300_000
+    assert all(a[2] <= b[2] for a, b in zip(records, records[1:]))

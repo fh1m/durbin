@@ -202,7 +202,7 @@ def test_a_dead_stream_on_a_talking_controller_is_asked_again_then_reset():
     assert link.silences == 1 and port.resets == 1
 
 
-def test_a_stream_refused_while_the_last_one_drains_is_asked_again_when_it_ends():
+def test_a_stream_refused_while_the_last_one_drains_is_asked_again_when_the_drain_is_done():
     """Kutum, 2026-12-09: STOP then STREAM; the controller refused the STREAM while the old
     stream drained, the trigger stayed idle a full second, and both sensors powered down."""
     port, clock = Port(), Clock()
@@ -213,6 +213,10 @@ def test_a_stream_refused_while_the_last_one_drains_is_asked_again_when_it_ends(
     port.sent.clear()
     port.chunks = [line(5, 1, 'ERROR', 'stream_unavailable') + line(5, 2, 'EVENT', 'stream_end', 61, 'stop')]
     clock.t = 0.01
+    link.poll()
+    assert port.sent == [], 'the controller refuses a STREAM until its last edges are out'
+    port.chunks = [line(5, 3, 'DONE', 'pulse_train')]
+    clock.t = 0.015
     link.poll()
     assert port.sent == [b'STREAM 61 8328 3200\n'] and link.refusals == 1 and link.restreams == 0
 

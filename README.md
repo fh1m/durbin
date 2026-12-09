@@ -47,7 +47,9 @@ durbin/link.py              the controller's serial link: leases, resets, re-ask
 durbin/sync.py              each camera's clock fitted to its strobes: frame k is strobe k
 durbin/capture.py           frames straight from V4L2 with their camera PTS (stdlib only)
 durbin/stereo.py            live stereo pairs of one exposure, on the controller clock
+durbin/rig.py               Durbin as one device: pairs and inertial samples on one clock, kept streaming
 durbin/feed.py              every USB device read in a real-time process of its own; a camera off the bus is brought back
+durbin/clock.py             the vehicle computer's clock placed on the controller's, from when lines arrive
 durbin/inertial.py          every inertial sample there, in order, by the sensor's own counter
 durbin/bridge.py            the AR0234's registers through the camera bridge's vendor interface
 tools/trigger_check.py      run the trigger against real cameras and grade it
@@ -55,7 +57,7 @@ tools/frame_identity.py     prove which picture is which exposure (needs OpenCV)
 tools/period_sweep.py       which trigger periods every camera follows
 tools/trigger_window.py     the trigger regimes and the long run, as an experiment
 tools/imu_check.py          restart the controller N times and grade the inertial rates
-tools/sync_check.py         both cameras and the IMU live: every frame on its strobe, both sensors set alike, no sample lost
+tools/sync_check.py         both cameras and the IMU live: every frame on its strobe, every strobe counted by both sensors, no sample lost
 tools/sensor_regs.py        read, dump or set a camera's sensor registers (volatile; OTP refused)
 tests/                      hardware-free
 docs/findings.md            what is known, and how well

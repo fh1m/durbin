@@ -31,7 +31,10 @@ project's ledger, not reproduced; treat as a lead).
 |---|---|
 | Firmware 1.1.0 answers MANIFEST and CLOCK; capture clock 80 MHz; no message lost in 5 s at 120 Hz with the host reading | measured here 2026-12-09 |
 | Strobe input L is the camera on the vehicle's "forward" port | measured here 2026-12-09. The prototype saw the opposite on another host: the mapping follows the ports, so identify it at start-up |
-| **The inertial unit reports stage 5 (configured) and sends nothing**: 9 interrupts since boot, interrupt line high, zero IMU records | measured here 2026-12-09. The prototype logged the same as intermittent, cause unknown. Suspect: the BNO08x's I2C clock stretching |
+| With firmware 1.1.0 the inertial unit was silent: configured (stage 5) with no samples, then stage 3 after each of five controller reboots | measured here 2026-12-09 |
+| **Cause: firmware 1.1.0 never resets the unit.** Pulsing its reset line low for 20 ms and releasing it wakes it in 100 ms, and its first I2C packet is the 276-byte advertisement: **97 of 97** resets | measured here 2026-12-09, `firmware/imu_probe` |
+| **SPI cannot be selected on this board.** The unit answered on I2C at 0x4b with the mode pin driven low, driven high, floating and pulled down, and never on SPI: 0 of 97. It is strapped for I2C in hardware (PS1 and PS0 low); GPIO9 does not move PS0. SPI needs both straps tied high on the breakout | measured here 2026-12-09, `firmware/imu_probe` |
+| Reset must be released, not driven high: an earlier probe that drove it high, with the address pin also driven, never saw the unit wake. Which of the two mattered is not isolated | measured here 2026-12-09 |
 | 256 Hz accelerometer and 200 Hz gyro when it runs | prototype |
 
 ## Not known

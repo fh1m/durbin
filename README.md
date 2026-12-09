@@ -12,7 +12,7 @@ calibration, depth and odometry are **not working yet**. Nothing has been in wat
 |---|---|
 | cameras | 2 x DECXIN 2M-2159V2 (onsemi AR0234, global shutter, USB 2.0 UVC), trigger and strobe pins at 1.8 V |
 | controller | Seeed XIAO ESP32-S3: one trigger output, loopback and two strobe captures at 80 MHz |
-| inertial | BNO08x on I2C with interrupt (SPI wired, unused) |
+| inertial | BNO08x on I2C with interrupt and a reset line. The SPI wires are there, but the unit is strapped for I2C |
 | host | anything with V4L2 and a serial port; measured on a Raspberry Pi 5 |
 
 ## What is measured
@@ -31,6 +31,7 @@ optically. [`docs/findings.md`](docs/findings.md) has every finding with its sta
 
 ```
 firmware/durbin_firmware/   the controller (Arduino, ESP32-S3)
+firmware/imu_probe/         bench probe: which bus the inertial unit answers on (ESP-IDF)
 durbin/protocol.py          the serial lines, parsed and checksummed
 durbin/timing.py            edges to exposures, delays and stereo skew
 tools/trigger_check.py      run the trigger against real cameras and grade it

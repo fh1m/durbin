@@ -1,0 +1,3 @@
+.pio/
+sdkconfig.xiao_esp32s3
+sdkconfig

@@ -217,6 +217,10 @@ and what owning it would give.
 
 ## In order
 
+Each layer's choice between open code and our own, and the measurement that settles it, is
+in [`stack.md`](stack.md).
+
+
 1. Land live sync and the stereo pairer (this branch). Then measure on the Pi: the CPU cost
    of decoding both MJPEG streams, and the controller-to-Pi clock fit.
 2. Phase 2 calibration with the health number, and the rigid bracket.

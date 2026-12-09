@@ -63,6 +63,7 @@ tests/                      hardware-free
 docs/findings.md            what is known, and how well
 docs/plan.md                from a synced pair to depth the vehicle can trust, phase by phase
 docs/prior-work.md          the prototype this replaces, and what to reuse from it
+docs/stack.md               every layer above timing: open code or ours, and the measurement that decides
 ```
 
 ## Run

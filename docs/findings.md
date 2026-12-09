@@ -40,6 +40,14 @@ project's ledger, not reproduced; treat as a lead).
 | A controller that nobody reads drops its own lines: 2.5 s unread cost about 880 messages. A host must read continuously or count loss only from its own request | measured here 2026-12-09 |
 | At rest the accelerometer reads about -9.8 m/s2 on its Y axis: the unit's Y points up as mounted on the bench | measured here 2026-12-09. Axes against the cameras are not measured |
 
+## Clock against the host
+
+| finding | standing |
+|---|---|
+| Mapping the controller clock to the host by `CLOCK` round trips over USB, with the inertial stream running: 400 of 400 answered, round trip 2.1 ms at best, 5.7 ms median, 25 ms worst | measured here 2026-12-09 |
+| Residual of the mapping after removing drift (7 ppm): 1.1 ms standard deviation over every probe (worst 6.6 ms); 0.5 ms (worst 0.85 ms) keeping only the fastest quarter | measured here 2026-12-09. A scratch script, not yet a tool in this repository |
+| So anything stamped on the controller is known on the host clock to about half a millisecond, and no better, without a wire | follows from the row above |
+
 ## Not known
 
 - Which JPEG belongs to which exposure, proved by a time code in the picture.

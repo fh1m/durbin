@@ -33,7 +33,7 @@ a second at 120 Hz, though the strobe still fires on every pulse. The inertial u
 (256 Hz acceleration, 200 Hz rotation).
 
 Which picture belongs to which exposure is proved at 30 Hz from the pictures themselves
-(`tools/frame_identity.py`): each picture shows the exposure nearest it in time. [`docs/findings.md`](docs/findings.md) has every finding with its standing.
+(`tools/frame_identity.py`), and every frame is named in hardware: its camera's own exposure time, fitted to the controller's strobe edges, puts frame k on strobe k to half a microsecond (`durbin/sync.py`). [`docs/findings.md`](docs/findings.md) has every finding with its standing.
 
 ## Layout
 
@@ -50,6 +50,7 @@ tools/trigger_window.py     the trigger regimes and the long run, as an experime
 tools/imu_check.py          restart the controller N times and grade the inertial rates
 tests/                      hardware-free
 docs/findings.md            what is known, and how well
+docs/plan.md                from a synced pair to depth the vehicle can trust, phase by phase
 docs/prior-work.md          the prototype this replaces, and what to reuse from it
 ```
 

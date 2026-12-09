@@ -5,8 +5,8 @@ electrical pulse, both exposures timestamped at the sensor, and an inertial unit
 clock. It stands alone, like a ZED or a VersaVIS, and is also the forward eyes of the Mongla
 vehicle.
 
-**State, 2026-12-09.** Synchronised capture and inertial samples **run today** on the bench.
-Frame identity, calibration, depth and odometry are **not done yet**. Nothing has been in water.
+**State, 2026-12-09.** Synchronised capture and inertial samples **run today** on the bench,
+and frame identity is proved at 30 Hz. Calibration, depth and odometry are **not done yet**. Nothing has been in water.
 
 | part | what |
 |---|---|
@@ -24,8 +24,8 @@ On the vehicle computer, 1280x720 MJPG, exposure asked 600 us (`tools/trigger_ch
 | 33 333 us (30 Hz) | 152 | 152 | 152 | 604 us | 1 276 us | 0 us |
 | 8 328 us (120.08 Hz) | 598 | 598 | 598 | 603 to 604 us | 1 276 to 1 347 us | -1 to 0 us |
 
-These are electrical timings. Which JPEG belongs to which exposure is not yet proved
-optically. [`docs/findings.md`](docs/findings.md) has every finding with its standing.
+Which picture belongs to which exposure is proved at 30 Hz from the pictures themselves
+(`tools/frame_identity.py`): each picture shows the exposure nearest it in time. [`docs/findings.md`](docs/findings.md) has every finding with its standing.
 
 ## Layout
 
@@ -34,7 +34,9 @@ firmware/durbin_firmware/   the controller (Arduino, ESP32-S3)
 firmware/imu_probe/         bench probe: which bus the inertial unit answers on (ESP-IDF)
 durbin/protocol.py          the serial lines, parsed and checksummed
 durbin/timing.py            edges to exposures, delays and stereo skew
+durbin/identity.py          pictures matched to exposures, checked by brightness
 tools/trigger_check.py      run the trigger against real cameras and grade it
+tools/frame_identity.py     prove which picture is which exposure (needs OpenCV)
 tools/imu_check.py          restart the controller N times and grade the inertial rates
 tests/                      hardware-free
 docs/findings.md            what is known, and how well
@@ -61,4 +63,5 @@ The host needs only Python 3.10 or newer and `pyserial`, plus `v4l2-ctl` for the
 | strobe, each camera | GPIO1, GPIO2 | camera pin 4 through 4.8 k to a 2N2222 base (10 k to ground); collector pulled to 3.3 V by 10 k. Inverting: exposure start is the falling edge |
 | inertial | GPIO5 SCL, GPIO6 SDA, GPIO44 interrupt, GPIO8 reset | GPIO3 held high; GPIO43 and GPIO9 are wired but unused: the unit is strapped for I2C |
 
-**Warning:** the camera pins are 1.8 V logic. Never drive them from 3.3 V directly.
+**Warning:** put the cameras in their 120 fps mode before triggering; at 30 fps the exposure
+and the strobe pin are not exact. And the camera pins are 1.8 V logic. Never drive them from 3.3 V directly.

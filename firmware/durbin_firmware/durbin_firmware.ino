@@ -14,6 +14,8 @@ constexpr int RightStrobePin = 2;
 constexpr int ImuInterruptPin = 44;
 constexpr int SdaPin = 6;
 constexpr int SclPin = 5;
+constexpr int ImuResetPin = 8;
+constexpr int ImuSelectPin = 3;
 constexpr uint8_t ImuAddress = 0x4b;
 constexpr unsigned ImuPeriodUs = 5000;
 constexpr unsigned ImuIrqCapacity = 32;
@@ -185,15 +187,22 @@ int imuWrite(sh2_Hal_t*, uint8_t* data, unsigned size) {
   return Wire.endTransmission() == 0 && count == size ? size : 0;
 }
 
-int imuOpen(sh2_Hal_t* hal) {
-  uint8_t reset[] = {5, 0, 1, 0, 1};
-  for (unsigned attempt = 0; attempt < 5; ++attempt) {
-    if (imuWrite(hal, reset, sizeof reset) == sizeof reset) {
+// The unit is reset by its reset line, not by a command: a unit that is not
+// already listening never hears the command (findings.md, Controller). The
+// line is pulsed low and then released, because the breakout pulls it up.
+int imuOpen(sh2_Hal_t*) {
+  pinMode(ImuSelectPin, OUTPUT);
+  digitalWrite(ImuSelectPin, HIGH);
+  pinMode(ImuResetPin, OUTPUT);
+  digitalWrite(ImuResetPin, LOW);
+  delay(20);
+  pinMode(ImuResetPin, INPUT_PULLUP);
+  for (unsigned waited = 0; waited < 600; ++waited) {
+    if (!digitalRead(ImuInterruptPin)) {
       imuStage = 2;
-      delay(300);
       return 0;
     }
-    delay(30);
+    delay(1);
   }
   return -1;
 }
@@ -356,7 +365,7 @@ void command() {
     portENTER_CRITICAL(&imuInterruptLock);
     const unsigned highWater = irqHighWater, missed = irqDrops;
     portEXIT_CRITICAL(&imuInterruptLock);
-    snprintf(fields, sizeof fields, "1,1.1.0,RMT+MCPWM+IMURAW+IMUT,%u,%u,%u,%u,%u,%u",
+    snprintf(fields, sizeof fields, "1,1.2.0,RMT+MCPWM+IMURAW+IMUT,%u,%u,%u,%u,%u,%u",
              siPeriodUs, rawPeriodUs, highWater, missed, imuReadErrors, imuAuxDrops);
     emit("MANIFEST", fields);
     return;

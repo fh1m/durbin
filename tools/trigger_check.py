@@ -83,8 +83,12 @@ def main():
     triggers = trigger_rises(edges)
     shots = {side: exposures(edges, side) for side in cameras}
     print(f'period {args.period_us} us, exposure asked {args.exposure_us} us, {args.seconds:.0f} s')
-    print(f'  triggers {len(triggers)}   controller messages lost {lost_messages(records)}')
+    # Counted from the acknowledgement on: lines sent while nobody was reading are not this run's.
+    lost = lost_messages(records[first:])
+    print(f'  triggers {len(triggers)}   controller messages lost {lost}')
     failures = []
+    if lost:
+        failures.append(f'{lost} controller messages lost')
     if not acked:
         failures.append('the controller did not accept STREAM')
     for side in cameras:

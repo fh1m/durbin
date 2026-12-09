@@ -24,6 +24,13 @@ On the vehicle computer, 1280x720 MJPG, exposure asked 600 us (`tools/trigger_ch
 | 33 333 us (30 Hz) | 152 | 152 | 152 | 604 us | 1 276 us | 0 us |
 | 8 328 us (120.08 Hz) | 598 | 598 | 598 | 603 to 604 us | 1 276 to 1 347 us | -1 to 0 us |
 
+The cameras start an exposure on every pulse only when the period is at least the exposure
+plus 9 440 us: 99 Hz at 600 us of exposure, 87 Hz at 2 ms, 74 Hz at 4 ms. At 120 Hz they run
+on their own 8 328.10 us frame, and the controller holds the trigger in step with it: twelve
+minutes, 86 456 of 86 456 exposures on each camera, each between 1 149 and 1 401 us after its
+pulse. The inertial unit ran ten minutes beside a 90 Hz trigger with no sample lost
+(256 Hz acceleration, 200 Hz rotation).
+
 Which picture belongs to which exposure is proved at 30 Hz from the pictures themselves
 (`tools/frame_identity.py`): each picture shows the exposure nearest it in time. [`docs/findings.md`](docs/findings.md) has every finding with its standing.
 

@@ -73,3 +73,14 @@ def suspect_pairs(left, right, max_skew_us=5, max_width_change_us=20):
             or abs(a.width_us - b.width_us) > max_width_change_us
             or abs(a.width_us - typical) > max_width_change_us
             or abs(b.width_us - typical) > max_width_change_us]
+
+
+# After an exposure ends the cameras take a trigger again only about 8 164 us
+# later (docs/findings.md, Trigger regimes): measured from pulse to pulse, the
+# exposure plus 9 440 us.
+SLAVED_GAP_US = 9440
+
+
+def min_slaved_period_us(exposure_us: int) -> int:
+    """The shortest trigger period at which every pulse starts its own exposure."""
+    return exposure_us + SLAVED_GAP_US

@@ -48,3 +48,15 @@ def test_a_cut_short_exposure_and_a_skewed_pair_are_flagged():
     right[7] = Exposure(8328 * 7 + 1499, 604)             # one camera a frame late
     assert suspect_pairs(left, right) == [4, 7]
     assert suspect_pairs(left, right[:-1]) is None        # unequal counts are not paired at all
+
+
+def test_the_shortest_slaved_period_matches_the_measured_edges():
+    """Kutum, 2026-12-09, gap sweeps in 20 us steps (100 us at 8 000): for each
+    exposure, the longest gap that was not slaved and the shortest that was."""
+    from durbin.timing import min_slaved_period_us
+    measured = {600: (10020, 10040), 2000: (11400, 11420), 4000: (13400, 13420),
+                5900: (15280, 15300), 8000: (17300, 17400)}
+    for exposure, (refused, slaved) in measured.items():
+        rule = min_slaved_period_us(exposure)
+        assert rule > refused, (exposure, rule)
+        assert rule - slaved <= 60, (exposure, rule)

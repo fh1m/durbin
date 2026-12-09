@@ -42,7 +42,8 @@ if mode=='gap':
     for exp in map(int,sys.argv[2].split(',')):
         for d in cams: c(d,'-c','sharpness=%d'%exp)
         edges(b'PULSE 2 5 33333 3200\n',0.6); out=[]
-        for n,g in enumerate(range(8200,10321,20),3):
+        lo,hi,step=(list(map(int,sys.argv[3:6]))+[8200,10320,20][len(sys.argv[3:6]):])
+        for n,g in enumerate(range(lo,hi+1,step),3):
             ed,_=edges(b'PULSE %d 2 %d 3200\n'%(n,g),0.33); tr=trigger_rises(ed)
             res=[]
             for ch in 'LR':
@@ -52,7 +53,7 @@ if mode=='gap':
         print('exposure',exp,'| gap: second exposure delay after its trigger, L (R shown where different)')
         print(' '.join('%d:%s%s'%(g,a,'' if a==b else '/'+b) for g,a,b in out))
 else:
-    for d in cams: c(d,'-c','sharpness=600')
+    for d in cams: c(d,'-c','sharpness=%d'%int(os.environ.get('DURBIN_EXPOSURE','600')))
     secs=float(sys.argv[2]); period=int(sys.argv[3]); extra=' '.join(sys.argv[4:6])
     l.write(('STREAM 9 %d 3200 %s'%(period,extra)).strip().encode()+b'\n'); data=b''; t0=k=time.monotonic()
     while time.monotonic()-t0<secs:

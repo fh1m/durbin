@@ -18,7 +18,8 @@ import serial
 sys.path.insert(0, __file__.rsplit('/', 2)[0])
 from durbin.cleanup import on_exit  # noqa: E402
 from durbin.protocol import edge_of, lost_messages, parse_line  # noqa: E402
-from durbin.timing import exposures, stereo_skew, trigger_rises, trigger_to_exposure  # noqa: E402
+from durbin.timing import (exposures, min_slaved_period_us, stereo_skew,  # noqa: E402
+                           trigger_rises, trigger_to_exposure)
 
 REQUEST = 11
 
@@ -85,6 +86,9 @@ def main():
     triggers = trigger_rises(edges)
     shots = {side: exposures(edges, side) for side in cameras}
     print(f'period {args.period_us} us, exposure asked {args.exposure_us} us, {args.seconds:.0f} s')
+    if args.period_us < min_slaved_period_us(args.exposure_us):
+        print(f'  WARNING: below {min_slaved_period_us(args.exposure_us)} us the cameras do not start '
+              'an exposure on every pulse at this exposure (docs/findings.md, Trigger regimes)')
     # Counted from the acknowledgement on: lines sent while nobody was reading are not this run's.
     lost = lost_messages(records[first:])
     print(f'  triggers {len(triggers)}   controller messages lost {lost}')

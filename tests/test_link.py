@@ -200,3 +200,45 @@ def test_a_dead_stream_on_a_talking_controller_is_asked_again_then_reset():
         clock.t = step * 0.1
         link.poll()
     assert link.silences == 1 and port.resets == 1
+
+
+def test_a_stream_refused_while_the_last_one_drains_is_asked_again_when_it_ends():
+    """Kutum, 2026-12-09: STOP then STREAM; the controller refused the STREAM while the old
+    stream drained, the trigger stayed idle a full second, and both sensors powered down."""
+    port, clock = Port(), Clock()
+    link = Link(lambda: port, clock=clock)
+    link.stream(61, 8328, 3200)
+    link.stop()
+    link.stream(61, 8328, 3200)
+    port.sent.clear()
+    port.chunks = [line(5, 1, 'ERROR', 'stream_unavailable') + line(5, 2, 'EVENT', 'stream_end', 61, 'stop')]
+    clock.t = 0.01
+    link.poll()
+    assert port.sent == [b'STREAM 61 8328 3200\n'] and link.refusals == 1 and link.restreams == 0
+
+
+def test_a_refusal_with_no_end_heard_is_asked_again_soon_not_after_a_second():
+    port, clock = Port(), Clock()
+    link = Link(lambda: port, clock=clock)
+    link.stream(61, 8328, 3200)
+    port.sent.clear()
+    port.chunks = [line(5, 1, 'ERROR', 'stream_unavailable')]
+    clock.t = 0.01
+    link.poll()
+    assert port.sent == []
+    clock.t = 0.07
+    link.poll()
+    assert port.sent == [b'STREAM 61 8328 3200\n'] and link.restreams == 0
+
+
+def test_a_refusal_after_stop_is_not_asked_again():
+    port, clock = Port(), Clock()
+    link = Link(lambda: port, clock=clock)
+    link.stream(61, 8328, 3200)
+    link.stop()
+    port.sent.clear()
+    port.chunks = [line(5, 1, 'ERROR', 'stream_unavailable')]
+    for t in (0.01, 0.1, 0.5):
+        clock.t = t
+        link.poll()
+    assert port.sent == []

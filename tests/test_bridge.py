@@ -65,3 +65,23 @@ def test_otp_registers_are_refused_and_nothing_is_sent():
 def test_flash_and_memory_writes_are_never_sent(code, selector):
     with pytest.raises(ValueError):
         bridge.query(-1, code, selector, bytes(4), ioctl=FakeBridge({}))
+
+
+def test_mismatched_names_only_the_registers_that_differ():
+    left = bridge.Sensor('/dev/null', ioctl=FakeBridge({r: 1 for r in bridge.MATCHED}), fd=-1)
+    right = bridge.Sensor('/dev/null', ioctl=FakeBridge({**{r: 1 for r in bridge.MATCHED}, 0x3012: 90}), fd=-1)
+    assert bridge.mismatched(left, right) == {0x3012: (1, 90)}
+    assert bridge.mismatched(left, left) == {}
+
+
+def test_the_counter_is_counted_across_its_wrap_and_absent_when_the_sensor_is_off():
+    assert bridge.exposures_between(10, 250) == 240
+    assert bridge.exposures_between(65500, 34) == 70       # measured: a 600 s run wraps once
+    assert bridge.exposures_between(0xFFFF, 250) is None
+    assert bridge.exposures_between(250, 0xFFFF) is None
+
+
+def test_trigger_mode_is_read_from_the_sensor_itself():
+    assert bridge.triggered(0x2958)          # measured with backlight_compensation=2
+    assert not bridge.triggered(0x205C)      # measured free-running
+    assert not bridge.triggered(0x2958 | bridge.STREAM_BIT)

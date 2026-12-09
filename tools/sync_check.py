@@ -2,18 +2,23 @@
 """Check that every frame of both cameras is named by its own exposure, live.
 
 Puts both cameras in trigger mode, captures video and metadata straight from
-V4L2 (`durbin.capture`), records the controller's strobe edges through
-`durbin.link`, then locks each camera's clock to its strobes and places every
-frame (`durbin.sync`). Fails if a lock is not unique, if any frame lands on no
-strobe, if a placed frame's residual exceeds 5 us, or if a left and a right
-frame are paired from different exposures. Lost frames are named by their
-strobe, not failed: a lost frame that is named is the point.
+V4L2 (`durbin.capture`) in a process of its own (`durbin.feed`), records the
+controller's strobe edges through `durbin.link`, then locks each camera's clock
+to its strobes and places every frame (`durbin.sync`). Fails if a lock is not
+unique, if any frame lands on no strobe, if a placed frame's residual exceeds
+5 us, if a left and a right frame are paired from different exposures, if the
+controller ended its stream, if a line from it was lost, if an inertial sample
+was skipped, late or out of order, if a sensor is not in trigger mode or the
+two are configured differently, or if a sensor's own exposure count
+(`durbin.bridge`) disagrees with the strobes sent. Lost frames are named by
+their strobe, not failed: a lost frame that is named is the point.
 
 No picture is kept or written anywhere.
 """
 import argparse
 import glob
 import json
+import os
 import subprocess
 import sys
 import time
@@ -22,21 +27,38 @@ from pathlib import Path
 import serial
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from durbin.bridge import FRAME_COUNT, NO_FRAME, RESET_REGISTER, Sensor, exposures_between, mismatched, triggered  # noqa: E402
 from durbin.capture import PTS_TICKS_PER_US, Camera  # noqa: E402
 from durbin.cleanup import on_exit  # noqa: E402
+from durbin.feed import CaptureProcess  # noqa: E402
+from durbin.inertial import Inertial  # noqa: E402
 from durbin.link import Link  # noqa: E402
-from durbin.protocol import edge_of  # noqa: E402
+from durbin.protocol import edge_of, lost_messages  # noqa: E402
 from durbin.stereo import StereoSync  # noqa: E402
 from durbin.sync import FrameClock, pair, unwrap32  # noqa: E402
 
 REQUEST = 61
 CID_SHARPNESS = 0x0098091B       # the exact exposure word, in microseconds (findings.md)
 RESIDUAL_BAR_US = 5.0
+COUNT_EVERY_S = 5.0              # well inside the 16-bit counter's 546 s wrap at 120 Hz
+COUNT_BAR = 3                    # sensor-counted exposures against strobes: one 22 ms register read either side
 LOCK_FRAMES = 60
 
 
 def control(device, *settings):
     subprocess.run(['v4l2-ctl', '-d', device, *settings], check=False, capture_output=True)
+
+
+def usb_device(device):
+    """The camera's USB device in sysfs; found while the camera is there, since its video node leaves with it."""
+    node = Path('/sys/class/video4linux') / Path(os.path.realpath(device)).name / 'device'
+    return Path(os.path.realpath(node)).parent
+
+
+def usb_authorize(usb, on):
+    """Take a camera off the bus (0) or let it back (1): what a pulled cable does, undone by the next 1."""
+    subprocess.run(['sudo', '-n', 'tee', str(usb / 'authorized')], input=f'{on}\n', text=True,
+                   check=True, capture_output=True)
 
 
 def main():
@@ -52,6 +74,12 @@ def main():
     ap.add_argument('--hide-from-live', type=int, default=None,
                     help='keep this left frame from the live pairer only: inside the first 60 it must '
                          'fail its lock, ask the stream again and lock on the new one')
+    ap.add_argument('--starve', type=float, nargs=2, default=None, metavar=('FROM_S', 'TO_S'),
+                    help='hold this loop 65 ms in every 75 between these seconds; the devices are read by '
+                         'their own threads, so nothing may be lost, refused or restreamed')
+    ap.add_argument('--drop-left', type=float, default=None, metavar='AT_S',
+                    help='take the left camera off the bus for a second at this time: its lost frames must be '
+                         'named, it must come back and lock again, and no pair may join different exposures')
     ap.add_argument('--save', help='write the strobe times and frame PTS (no pictures) to this JSON file')
     args = ap.parse_args()
 
@@ -60,11 +88,22 @@ def main():
         control(device, '--set-fmt-video=width=1280,height=720,pixelformat=MJPG', '-p', '120')
         control(device, '-c', 'auto_exposure=1', '-c', 'backlight_compensation=2')
     on_exit([], devices.values())
-    cameras = {side: Camera(device) for side, device in devices.items()}
-    for camera in cameras.values():
+
+    def bring_up(device):
+        # Everything a camera needs to be in trigger mode, so one that comes back off the bus has it all.
+        control(device, '--set-fmt-video=width=1280,height=720,pixelformat=MJPG', '-p', '120')
+        control(device, '-c', 'auto_exposure=1', '-c', 'backlight_compensation=2')
+        camera = Camera(device, buffers=16)
         camera.start()
-    for camera in cameras.values():
         camera.control(CID_SHARPNESS, args.exposure_us)
+        return camera
+
+    cameras = {side: bring_up(device) for side, device in devices.items()}
+    # The sensors themselves, read through the bridge (durbin.bridge) on handles of their own.
+    sensors = {side: Sensor(device) for side, device in devices.items()}
+    time.sleep(0.2)
+    differ = mismatched(sensors['L'], sensors['R'])
+    modes = {side: sensors[side].read(RESET_REGISTER) for side in sensors}
 
     port = next(iter(glob.glob('/dev/serial/by-id/usb-Espressif*')), None)
     if port is None:
@@ -72,38 +111,125 @@ def main():
     link = Link(lambda: serial.Serial(port, 115200, timeout=0))
     time.sleep(0.5)
     link.poll()
-    link.stream(REQUEST, args.period_us, 3200, *[int(v) for v in args.lock.split()])
+    feed = CaptureProcess(link, cameras, reopen={side: (lambda d=device: bring_up(d)) for side, device in devices.items()})
+    lock_steps = [int(v) for v in args.lock.split()]
+    feed.command('stream', REQUEST, args.period_us, 3200, *lock_steps)
 
     # The live pairer runs beside the recording; the offline check below must agree with it.
+    # The devices are read by a process of their own (durbin.feed): this loop may fall behind, the USB links may not.
     strobes, frames = {'L': [], 'R': []}, {'L': [], 'R': []}
     live, live_pairs, relocks = StereoSync(), [], 0
-    end = time.monotonic() + args.seconds
-    while time.monotonic() < end:
-        for record in link.poll():
+    restarts_seen = 0
+    hidden = {args.discard, args.hide_from_live} - {None}
+    inertial, numbered, said = Inertial(), [], []
+    # A camera back from the bus restarts its clock, so the offline check locks it again from the
+    # first stream after its return; frames between the return and that stream are never placed.
+    # Each segment is [first frame, end, the stream it starts in]; a stream is known by the strobe
+    # index at its acknowledgement, so a lock looks only at its own stream's strobes: every stream
+    # starts with the same anchors, which made a lock over all of them ambiguous.
+    segments, camera_events, returning = {'L': [[0, None, 0]], 'R': [[0, None, 0]]}, [], set()
+    stream_starts = {'L': [], 'R': []}
+    streamed = acknowledged = False
+
+    begin = time.monotonic()
+
+    def handle(item):
+        nonlocal live_pairs, restarts_seen, streamed
+        if item[0] == 'record':
+            record = item[1]
+            nonlocal acknowledged
+            # Lines from before this run are still in the pipe; count from our own acknowledgement.
+            acknowledged = acknowledged or (record.kind == 'ACK' and record.fields[:1] == (str(REQUEST),))
+            if acknowledged:
+                inertial.record(record)
+                numbered.append(record)
+                if record.kind in ('EVENT', 'ERROR', 'ACK'):
+                    said.append((round(time.monotonic() - begin, 2), record.kind, *record.fields))
             if record.kind == 'ACK' and record.fields[:2] == (str(REQUEST), '0'):
-                live.start()
+                # A new stream on the same controller clock keeps the lock; only the first
+                # stream, or one after the controller rebooted, starts the pairer over.
+                if not streamed or feed.stats['restarts'] != restarts_seen:
+                    live.start()
+                else:
+                    live.restream()
+                streamed, restarts_seen = True, feed.stats['restarts']
+                for side in stream_starts:
+                    stream_starts[side].append(len(strobes[side]))
+                for side in returning:
+                    segments[side].append([len(frames[side]), None, len(stream_starts[side]) - 1])
+                returning.clear()
             edge = edge_of(record)
             if edge and edge.high and edge.channel in strobes:
                 strobes[edge.channel].append(float(edge.time_us))
                 live_pairs += live.strobe(edge.channel, edge.time_us)
-        for side, camera in cameras.items():
-            for sequence, pts, _ in camera.read(timeout=0.002):
-                frames[side].append((sequence, pts))
-                hidden = {args.discard, args.hide_from_live} - {None}
-                if not (side == 'L' and len(frames['L']) - 1 in hidden):
-                    live_pairs += live.frame(side, pts)
-        if live.lock_failed:
-            relocks += 1
-            live.lock_failed = False
-            link.stop()
-            link.stream(REQUEST, args.period_us, 3200, *[int(v) for v in args.lock.split()])
-    link.stop()
-    for _ in range(20):
-        link.poll()
-        for camera in cameras.values():
-            camera.read(timeout=0.01)
+        elif item[0] == 'camera':
+            camera_events.append(item[1:3])
+            if item[2] == 'back':
+                # Its clock may have restarted: that side alone locks again, on a new stream's anchors.
+                if segments[item[1]][-1][1] is None:
+                    segments[item[1]][-1][1] = len(frames[item[1]])
+                returning.add(item[1])
+                live.reset(item[1])
+                sensors[item[1]].close()
+                sensors[item[1]] = Sensor(devices[item[1]])
+                feed.command('stop')
+                feed.command('stream', REQUEST, args.period_us, 3200, *lock_steps)
+        else:
+            _, side, sequence, pts, _ = item
+            frames[side].append((sequence, pts))
+            if not (side == 'L' and len(frames['L']) - 1 in hidden):
+                live_pairs += live.frame(side, pts)
+
+    def sensor_count():
+        for item in feed.take(timeout=0.001):
+            handle(item)
+        def count(side):
+            try:
+                return sensors[side].read(FRAME_COUNT)
+            except OSError:          # the camera is off the bus: no count, which the check names
+                return NO_FRAME
+        return {side: (count(side), len(strobes[side])) for side in sensors}
+
+    end = begin + args.seconds
+    counts, dropped_at = [], None
+    try:
+        while time.monotonic() < end:
+            if time.monotonic() - begin > 2.0 + COUNT_EVERY_S * len(counts):
+                counts.append(sensor_count())
+            if args.drop_left is not None and dropped_at is None and time.monotonic() - begin > args.drop_left:
+                dropped_at = time.monotonic() - begin
+                left_usb = usb_device(devices['L'])
+                try:
+                    usb_authorize(left_usb, 0)
+                    time.sleep(1.0)
+                finally:
+                    usb_authorize(left_usb, 1)
+            if args.starve and args.starve[0] < time.monotonic() - begin < args.starve[1]:
+                spin = time.monotonic() + 0.065
+                while time.monotonic() < spin:      # pure Python: holds the interpreter lock, as a busy consumer does
+                    pass
+            for item in feed.take(timeout=0.002):
+                handle(item)
+            if live.lock_failed:
+                relocks += 1
+                live.lock_failed = False
+                feed.command('stop')
+                feed.command('stream', REQUEST, args.period_us, 3200, *lock_steps)
+        counts.append(sensor_count())
+        feed.command('stop')
+        drain = time.monotonic() + 0.3
+        while time.monotonic() < drain:
+            for item in feed.take(timeout=0.01):
+                handle(item)
+    finally:
+        feed.close()
+    for item in feed.take(timeout=0.001):
+        handle(item)
     for camera in cameras.values():
-        camera.close()
+        try:
+            camera.close()      # the parent's copies; a camera that left the bus is already gone
+        except OSError:
+            pass
 
     if args.save:
         Path(args.save).write_text(json.dumps({'strobes': strobes, 'frames': frames}))
@@ -111,30 +237,90 @@ def main():
         del frames['L'][args.discard]
     failures, placed = [], {}
     print(f'{args.seconds:.0f} s at {args.period_us} us, exposure {args.exposure_us} us; '
-          f'link drops {link.drops}, silences {link.silences}, restreams {link.restreams}')
+          f'link drops {feed.stats["drops"]}, silences {feed.stats["silences"]}, restreams {feed.stats["restreams"]}, refused and asked again {feed.stats["refusals"]}, '
+          f'frames dropped by a full feed {feed.dropped}, capture process real-time {feed.realtime}')
+    print(f'  sensors: configured registers {"identical" if not differ else "DIFFER " + str({hex(r): v for r, v in differ.items()})}')
+    if differ:
+        failures.append(f'the two sensors are set differently: {sorted(hex(r) for r in differ)}')
+    for side in ('L', 'R'):
+        if len(counts) < 2:
+            failures.append('the run ended before the sensors were counted')
+            break
+        exposed = sent = 0
+        disagree = []
+        for a, b in zip(counts, counts[1:]):
+            step = exposures_between(a[side][0], b[side][0])
+            strobed = b[side][1] - a[side][1]
+            if step is None or abs(step - strobed) > COUNT_BAR:
+                disagree.append((step, strobed))
+            else:
+                exposed, sent = exposed + step, sent + strobed
+        print(f'  {side}: the sensor counted {exposed} exposures while the controller sent {sent} strobes, '
+              f'in {len(counts) - 1} reads; {len(disagree)} disagreed')
+        if disagree and any(e[1] == 'back' for e in camera_events) and len(disagree) <= 2:
+            # Measured: the camera that came back restarts its sensor, and the other one's sensor
+            # restarted at the same moment while its clock and every frame held (findings.md).
+            print(f'  {side}: the counter restarted when a camera came back, reported not failed: {disagree}')
+        elif disagree:
+            failures.append(f'{side}: the sensor counted exposures the strobes do not explain (counted, sent): {disagree[:5]}')
+    for side, value in modes.items():
+        if not triggered(value):
+            failures.append(f'{side}: the sensor is not waiting for its trigger (0x301A = {value:#06x})')
+    print(f'  sensors: 0x301A {", ".join(f"{s} {v:#06x}" for s, v in modes.items())}, '
+          f'{"both in trigger mode" if all(map(triggered, modes.values())) else "NOT in trigger mode"}')
+    for sensor in sensors.values():
+        sensor.close()
+    lost_lines = lost_messages(numbered)
+    period = {}
+    for name, c in sorted(inertial.channels.items()):
+        period[name] = (c.last_us - c.first_us) / max(1, c.samples - 1)
+        print(f'  inertial {name}: {c.samples} samples, {c.rate_hz:.1f} Hz, skipped {c.breaks}, '
+              f'backwards {c.backwards}, longest gap {c.longest_gap_us} us')
+        if c.breaks or c.backwards or c.longest_gap_us > 3 * period[name]:
+            failures.append(f'inertial {name}: {c.breaks} skipped, {c.backwards} backwards, '
+                            f'longest gap {c.longest_gap_us} us')
+    if not inertial.channels:
+        failures.append('no inertial sample during the run')
+    print(f'  controller lines lost on the link: {lost_lines}')
+    if lost_lines:
+        failures.append(f'{lost_lines} controller lines lost on the link')
+    if feed.stats['restreams']:
+        failures.append(f'the controller ended the stream {feed.stats["restreams"]} time(s): the host stopped reading it')
     for side in ('L', 'R'):
         seqs = [s for s, _ in frames[side]]
         skipped = sum(b - a - 1 for a, b in zip(seqs, seqs[1:]) if b - a > 1)
-        pts = [p / PTS_TICKS_PER_US for p in unwrap32([p for _, p in frames[side]])]
-        clock = FrameClock()
-        stale = clock.lock_skipping(pts, strobes[side], LOCK_FRAMES)
-        if stale is None:
-            failures.append(f'{side}: no unique lock of the first {LOCK_FRAMES} frames to the strobes')
+        spans = [(lo, len(frames[side]) if hi is None else hi) for lo, hi, _ in segments[side]]
+        starts = stream_starts[side] + [len(strobes[side])]
+        between = len(frames[side]) - sum(hi - lo for lo, hi in spans)
+        result, lost, stale_total, locked_all = [], 0, 0, True
+        for n, (lo, hi) in enumerate(spans):
+            pts = [p / PTS_TICKS_PER_US for p in unwrap32([p for _, p in frames[side][lo:hi]])]
+            clock = FrameClock()
+            k = segments[side][n][2]
+            stale = clock.lock_skipping(pts, strobes[side][starts[k]:starts[k + 1]] if k + 1 < len(starts) else [],
+                                        LOCK_FRAMES)
+            if stale is None:
+                failures.append(f'{side}: no unique lock of the first {LOCK_FRAMES} frames of segment {n} to the strobes')
+                locked_all = False
+                continue
+            stale_total += stale
+            result += [clock.place(p, strobes[side]) for p in pts[stale:]]
+            lost += clock.lost
+        if not locked_all:
             placed[side] = []
             continue
-        if stale:
-            print(f'  {side}: {stale} frame(s) before the first strobe skipped: the last stop\'s stranded exposure')
-        pts = pts[stale:]
-        result = [clock.place(p, strobes[side]) for p in pts]
+        if stale_total:
+            print(f'  {side}: {stale_total} frame(s) before a lock skipped: a stopped stream\'s stranded exposure')
         good = [r for r in result if r]
         worst = max((abs(r.residual_us) for r in good), default=float('nan'))
         named = sorted(set(range(good[0].strobe, good[-1].strobe + 1)) - {r.strobe for r in good}) if good else []
-        print(f'  {side}: strobes {len(strobes[side])}, frames {len(pts)} (driver sequence gaps {skipped}), '
-              f'placed {len(good)}, refused {len(pts) - len(good)}, lost {clock.lost}'
+        print(f'  {side}: strobes {len(strobes[side])}, frames {len(result)} (driver sequence gaps {skipped}), '
+              f'placed {len(good)}, refused {len(result) - len(good)}, lost {len(named)}'
               f'{" at strobes " + str(named[:10]) if named else ""}, worst residual {worst:.2f} us, '
-              f'frames without metadata {cameras[side].pairer.unpaired}')
-        if len(good) != len(pts):
-            failures.append(f'{side}: {len(pts) - len(good)} frames landed on no strobe')
+              f'frames without metadata {feed.unpaired[side]}, locked {len(spans)} time(s)'
+              f'{f", {between} frames between a return and its lock not placed" if between else ""}')
+        if len(good) != len(result):
+            failures.append(f'{side}: {len(result) - len(good)} frames landed on no strobe')
         if worst > RESIDUAL_BAR_US:
             failures.append(f'{side}: worst residual {worst:.2f} us over the {RESIDUAL_BAR_US} us bar')
         placed[side] = result
@@ -154,6 +340,13 @@ def main():
             failures.append(f'the live pairer did not recover from a hidden frame: {relocks} re-asks, {len(online)} pairs')
     elif online != offline[:len(online)] or len(offline) - len(online) > 4:
         failures.append(f'the live pairer gave {len(online)} pairs, the offline check {len(offline)}, and they differ')
+    print(f'  controller said: {said[:12]}{" ..." if len(said) > 12 else ""}')
+    if camera_events:
+        print(f'  cameras: {camera_events}')
+    if args.drop_left is not None and camera_events != [('L', 'lost'), ('L', 'back')]:
+        failures.append(f'the left camera was taken off the bus and came back as {camera_events}')
+    elif args.drop_left is None and camera_events:
+        failures.append(f'a camera left the bus: {camera_events}')
     if not pairs:
         failures.append('no stereo pair')
     for failure in failures:

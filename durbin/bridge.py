@@ -65,3 +65,39 @@ class Sensor:
 
     def close(self):
         os.close(self.fd)
+
+
+# Everything the bridge configures that decides what an exposure is: the window, the
+# frame and line length, integration, read mode, every gain, the stream and trigger
+# bits, embedded data, test pattern. Measured identical on both cameras under the sync
+# set-up (findings.md); what differs between the two chips are per-die trims and live
+# status words, which are left out.
+MATCHED = (0x3002, 0x3004, 0x3006, 0x3008, 0x300A, 0x300C, 0x3012, 0x3014, 0x301A, 0x3028,
+           0x3040, 0x3056, 0x3058, 0x305A, 0x305C, 0x305E, 0x3060, 0x3064, 0x3070, 0x30CE, 0x31AE)
+FRAME_COUNT = 0x303A
+NO_FRAME = 0xFFFF
+
+
+def mismatched(left, right, registers=MATCHED):
+    """Registers whose values differ between two sensors: {register: (left, right)}."""
+    return {r: (left.read(r), right.read(r)) for r in registers if left.read(r) != right.read(r)}
+
+
+def exposures_between(first, last):
+    """Exposures a sensor counted between two reads of FRAME_COUNT, or None if it was off.
+
+    The counter is 16 bits, wrapping every 546 s at 120 Hz: read it more often than that,
+    and compare each step with the strobes sent, which is how a restart shows.
+    """
+    if NO_FRAME in (first, last):
+        return None
+    return (last - first) % 0x10000
+
+
+RESET_REGISTER = 0x301A
+STREAM_BIT, GPI_EN_BIT = 1 << 2, 1 << 8
+
+
+def triggered(reset_register):
+    """The sensor waits for its trigger pin: GPI enabled, free-running stream off (findings.md)."""
+    return bool(reset_register & GPI_EN_BIT) and not reset_register & STREAM_BIT

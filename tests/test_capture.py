@@ -55,3 +55,11 @@ def test_a_frame_whose_metadata_never_comes_is_dropped_and_counted():
     for seq in range(10):
         p.video(seq, b'x')
     assert p.unpaired >= 6 and p.meta(9, 1) == (9, 1, b'x')
+
+
+def test_a_camera_whose_link_is_gone_is_missing_not_a_crash(tmp_path):
+    import pytest
+    from durbin.capture import metadata_node
+    with pytest.raises(FileNotFoundError):
+        metadata_node(str(tmp_path / 'mongla_cam_forward'))     # a udev link with no camera behind it
+    assert metadata_node('/dev/video2') == '/dev/video3'

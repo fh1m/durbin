@@ -95,7 +95,7 @@ deliver 60 pictures a second whatever the trigger says.
 
 | finding | standing |
 |---|---|
-| Firmware 1.6.0 (on the controller now) adds the fractional period and the delay lock described under Trigger regimes. Firmware 1.3.0 streams at any period from 8 200 to 35 000 us (1.2.0 and before: 8 328 or 33 333 only). Firmware 1.1.0 answers MANIFEST and CLOCK; capture clock 80 MHz; no message lost in 5 s at 120 Hz with the host reading | measured here 2026-12-09 |
+| Firmware 1.7.0 (on the controller now) watches its own loop and announces a stream it ended (below, Recovery). Firmware 1.6.0 adds the fractional period and the delay lock described under Trigger regimes. Firmware 1.3.0 streams at any period from 8 200 to 35 000 us (1.2.0 and before: 8 328 or 33 333 only). Firmware 1.1.0 answers MANIFEST and CLOCK; capture clock 80 MHz; no message lost in 5 s at 120 Hz with the host reading | measured here 2026-12-09 |
 | Strobe input L is the camera on the vehicle's "forward" port | measured here 2026-12-09. The prototype saw the opposite on another host: the mapping follows the ports, so identify it at start-up |
 | With firmware 1.1.0 the inertial unit was silent: configured (stage 5) with no samples, then stage 3 after each of five controller reboots | measured here 2026-12-09 |
 | **Cause: firmware 1.1.0 never resets the unit.** Pulsing its reset line low for 20 ms and releasing it wakes it in 100 ms, and its first I2C packet is the 276-byte advertisement: **97 of 97** resets | measured here 2026-12-09, `firmware/imu_probe` |
@@ -116,6 +116,19 @@ deliver 60 pictures a second whatever the trigger says.
 | A capture process left behind by a killed tool held both cameras: the next run saw every trigger and exposure and no frames | found and fixed 2026-12-09 (`durbin/cleanup.py`); killing a tool mid-run now leaves none |
 | **The controller's USB link to the vehicle computer drops and comes back, and the controller does not restart.** Seen 2026-12-09 with the port held open and idle: after 53 s the kernel logged a disconnect, `Cannot enable. Maybe the USB cable is bad?`, `device not accepting address, error -71` and a port power cycle, then the device again; the boot identifier and the inertial unit's interrupt count carried straight on. Four minutes afterwards without one. A tool reading at that moment fails with a serial error, and a running `STREAM` stops when its lease is not renewed. `STATUS` now ends with the reset reason (firmware 1.6.1) so a restart can be told from a link drop. The earlier 'no output until reset' may be the same thing. | seen here; cable, connector or port not determined |
 | `durbin.link` keeps a stream alive across a drop or a restart: it reopens the port, renews the lease and asks for the stream again. Tested with fakes; on the controller, a reset at 20 s into a one-minute 90 Hz stream cost 38 pulses (0.4 s) and the stream resumed by itself. Ten minutes at 90 Hz through it: 53 997 pulses, no drop. Every stream start shows one gap of about 36 ms after its first pulses | measured here, `tools/stream_soak.py` |
+
+## Recovery
+
+What the controller and `durbin.link` do when something stops, each forced on the controller on Kutum, 2026-12-09, firmware 1.7.0, streaming at 90 Hz (`STREAM 41 11111 3200`).
+
+| fault, forced how | what happens | cameras dark |
+|---|---|---|
+| The loop hangs (`HANG`, a bench command that stops feeding the watchdog) | The task watchdog resets the chip after 1 s, which stops the looping trigger; `STATUS` gives reset reason 6. The link finds the new boot and asks for the stream once | 1.56 s, with the host's own reset switched off |
+| The same, with the host's reset on | The host hears nothing for 1 s and resets the controller through RTS (reason 11), a moment before the watchdog would | 1.62 s |
+| The host stops reading for 1.2 s | The controller's buffer fills, it ends the stream and says so, `EVENT stream_end,41,tx_drop`, once the buffer has room; the link asks again, no reset | 1.03 s, most of it the stall itself |
+| A stream ends and its end is not heard | Records alone do not prove a stream, because the inertial unit talks without one. A second with records and no trigger edge gets the stream asked again; a second more and the controller is reset | tested with fakes (`tests/test_link.py`) |
+
+Before 1.7.0, one lost edge latched the controller: every later `STREAM` was refused until a restart. Now only edges lost during a stream end that stream, and a new one may start.
 
 ## Clock against the host
 

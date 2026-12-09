@@ -28,8 +28,9 @@ consumer runs: pairs of one exposure with both pictures and inertial samples tha
 back in time, on the controller clock, with every recovery inside it; the check runs on it.
 Each sensor's own frame counter is a second, independent witness: every read of it, on both
 cameras, under load and after a drop, is explained by one delay from strobe to count, with
-one exception in about 45 clean runs still open (findings.md, *Not known*). Still to build: item 3 (the firmware `MARK` is written, not yet
-flashed or measured), and the ROS node in Mongla that publishes the rig (bead m0e).
+one exception in about 45 clean runs still open (findings.md, *Not known*). Item 3 runs on the
+bench (firmware 1.8.0): a camera back on the bus relocks on a mark with the other camera losing
+no frame. Still to build: the ROS node in Mongla that publishes the rig (bead m0e).
 
 1. **Raw V4L2 capture** (`durbin/capture.py`, stdlib `ioctl` and `mmap`, no OpenCV): the video
    node and its metadata node per camera, each buffer paired by V4L2 sequence number with
@@ -39,7 +40,11 @@ flashed or measured), and the ROS node in Mongla that publishes the rig (bead m0
    a camera clock that leaves its line is reported and never published.
 3. **Lock at any time, not only at stream start.** Today the lock needs the stream's two
    anchor gaps. A firmware `MARK` command puts one longer period into a running stream, so
-   a host that restarts mid-stream locks again without stopping the cameras.
+   a host that restarts mid-stream locks again without stopping the cameras. The mark is
+   1.5 periods, 4 ms from one period and from two, so no lost frame can look like it. It
+   restarts both sensors' frame counters, as any trigger off the sensor's frame time does (the
+   AR0234's own timing), and nothing else: the counter check counts from it. The trigger
+   period must stay within about 0.1 ms of the frame time the UVC rate sets.
 4. **Trigger mode is set and checked by the capture**, never assumed: `backlight_compensation=2`,
    manual exposure, the exposure word written after the stream starts. A camera that
    free-runs shows as strobes at its own 8.33 ms with the trigger elsewhere: refused.
@@ -104,6 +109,12 @@ are the two to measure (OpenVINS calibrates extrinsics and time offset online; B
 the faster on embedded CPUs). Either one's output becomes a measurement with covariance
 into `mongla_localization`, never a second estimator (owner decision). SVIn2 and MINS show
 the same shape underwater and multi-sensor.
+
+The inertial samples are integrated by their own timestamps, never by an assumed rate: the
+BNO08x's fused reports are unevenly spaced (gaps to 11.8 ms at a 3.9 ms accelerometer period,
+consecutive sequence numbers either side), and its raw reports by 7.1 to 12.4 ms at 7.8 ms
+(findings.md). A preintegrator that counts samples, or a driver that resamples onto a fixed
+grid, puts those gaps into the motion.
 
 **Bar:** a known motion in the pool (a taped run) estimated with and without the stereo
 measurement; the error must fall, and the filter's NEES must stay consistent.

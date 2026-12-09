@@ -74,6 +74,16 @@ constexpr int64_t LockLowUs = 1150, LockHighUs = 1400;
 static unsigned streamHigh, streamExtra, lockSlow, lockFast;
 static bool lockEnabled;
 static uint64_t lastTriggerRiseTime;
+// MARK: one pulse of the running loop made an anchor period for a single pass, so a camera
+// that must lock again (it left the bus, or lost a frame among its first) finds one
+// unique gap without the stream stopping. A stopped stream restarts both sensors and
+// costs the other camera its frames (findings.md). The loop's phase is known from the
+// trigger's own rises: rises 0 and 1 are the anchors, rise n is loop pulse (n - 2) % 64.
+constexpr unsigned MarkAheadPulses = 4;
+static uint32_t streamRises;
+static int markIndex = -1;
+static unsigned markGapSent;   // the gap asked for: it is seen when a rise comes past half-way to it
+static uint64_t markSentAt;
 static int64_t lastDelayUs = -1;
 // The looping pattern lives in the pulse generator's own memory, 48 words a block.
 // The lock rewrites single words of it in place, so the train never stops: handing
@@ -431,7 +441,7 @@ void command() {
     portENTER_CRITICAL(&imuInterruptLock);
     const unsigned highWater = irqHighWater, missed = irqDrops;
     portEXIT_CRITICAL(&imuInterruptLock);
-    snprintf(fields, sizeof fields, "1,1.7.0,RMT+MCPWM+IMURAW+IMUT+WDT,%u,%u,%u,%u,%u,%u",
+    snprintf(fields, sizeof fields, "1,1.8.0,RMT+MCPWM+IMURAW+IMUT+WDT+MARK,%u,%u,%u,%u,%u,%u",
              siPeriodUs, rawPeriodUs, highWater, missed, imuReadErrors, imuAuxDrops);
     emit("MANIFEST", fields);
     return;
@@ -452,18 +462,29 @@ void command() {
       emit("IMUCFG", "failed");
       return;
     }
+    // Measured once in 30 runs: the setting took but all four queries came back empty. Each
+    // query's SH-2 code is reported, and the readback is tried again before it says observe.
     sh2_SensorConfig_t accel{}, gyro{}, accelRaw{}, gyroRaw{};
-    const bool verified = sh2_getSensorConfig(SH2_ACCELEROMETER, &accel) == SH2_OK &&
-                          sh2_getSensorConfig(SH2_GYROSCOPE_UNCALIBRATED, &gyro) == SH2_OK &&
-                          sh2_getSensorConfig(SH2_RAW_ACCELEROMETER, &accelRaw) == SH2_OK &&
-                          sh2_getSensorConfig(SH2_RAW_GYROSCOPE, &gyroRaw) == SH2_OK &&
-                          accel.reportInterval_us && gyro.reportInterval_us &&
-                          ((!count && !accelRaw.reportInterval_us && !gyroRaw.reportInterval_us) ||
-                           (count && accelRaw.reportInterval_us && gyroRaw.reportInterval_us));
-    char fields[96];
-    snprintf(fields, sizeof fields, "%s,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32,
+    int codes[4] = {};
+    bool verified = false;
+    unsigned tries = 0;
+    while (!verified && tries < 3) {
+      ++tries;
+      accel = gyro = accelRaw = gyroRaw = sh2_SensorConfig_t{};
+      codes[0] = sh2_getSensorConfig(SH2_ACCELEROMETER, &accel);
+      codes[1] = sh2_getSensorConfig(SH2_GYROSCOPE_UNCALIBRATED, &gyro);
+      codes[2] = sh2_getSensorConfig(SH2_RAW_ACCELEROMETER, &accelRaw);
+      codes[3] = sh2_getSensorConfig(SH2_RAW_GYROSCOPE, &gyroRaw);
+      verified = codes[0] == SH2_OK && codes[1] == SH2_OK && codes[2] == SH2_OK && codes[3] == SH2_OK &&
+                 accel.reportInterval_us && gyro.reportInterval_us &&
+                 ((!count && !accelRaw.reportInterval_us && !gyroRaw.reportInterval_us) ||
+                  (count && accelRaw.reportInterval_us && gyroRaw.reportInterval_us));
+    }
+    char fields[128];
+    snprintf(fields, sizeof fields, "%s,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%u,%d,%d,%d,%d",
              verified ? "readback" : "observe", accel.reportInterval_us, gyro.reportInterval_us,
-             accelRaw.reportInterval_us, gyroRaw.reportInterval_us);
+             accelRaw.reportInterval_us, gyroRaw.reportInterval_us, tries, codes[0], codes[1], codes[2],
+             codes[3]);
     emit("IMUCFG", fields);
     emit("EVENT", "imu_reset");
     return;
@@ -471,6 +492,29 @@ void command() {
   if (sscanf(input, "KEEP %u%n", &request, &parsed) == 1 && input[parsed] == '\0') {
     if (streamLeaseUntil && streamRequest == request && !streamStopRequestedAt)
       streamLeaseUntil = esp_timer_get_time() + StreamLeaseUs;
+    return;
+  }
+  parsed = 0;
+  unsigned markGapUs = AnchorPeriodUs;
+  if ((sscanf(input, "MARK %u%n", &request, &parsed) == 1 && input[parsed] == '\0') ||
+      (sscanf(input, "MARK %u %u%n", &request, &markGapUs, &(parsed = 0)) == 2 && input[parsed] == '\0')) {
+    // The gap's length is the caller's: one bridge restarts its sensor after a 33 ms gap
+    // (findings.md), and a lock needs only a gap that differs from the period by over 1 ms.
+    if (markGapUs < streamPeriodUs + 1000 || markGapUs > AnchorPeriodUs) {
+      emit("ERROR", "mark_gap");
+      return;
+    }
+    if (!streamLeaseUntil || streamRequest != request || streamStopRequestedAt || streamPriming ||
+        markIndex >= 0 || streamRises < 2 || (!lockMemory && !findStreamMemory())) {
+      emit("ERROR", "mark_unavailable");
+      return;
+    }
+    markIndex = (streamRises - 2 + MarkAheadPulses) % StreamLoop;
+    rmt_data_t longer = streamPulse[markIndex];
+    longer.duration1 = markGapUs - streamHigh;
+    markGapSent = markGapUs;
+    lockMemory[markIndex] = longer.val;
+    markSentAt = esp_timer_get_time();
     return;
   }
   parsed = 0;
@@ -516,6 +560,9 @@ void command() {
     streamEndPending = false;
     streamStopRequestedAt = 0;
     lastTriggerFallUs = 0;
+    lastTriggerRiseTime = 0;
+    streamRises = 0;
+    markIndex = -1;
     streamLeaseUntil = esp_timer_get_time() + StreamLeaseUs;
     char fields[64];
     snprintf(fields, sizeof fields, "%u,0,%u,%u", request, period, high);
@@ -640,8 +687,18 @@ void loop() {
   for (unsigned budget = 0; edges && budget < 24 && xQueueReceive(edges, &edge, 0) == pdTRUE; ++budget) {
     if (edge.channel == 'T' && !edge.high)
       lastTriggerFallUs = edge.serviceUs;
-    if (edge.channel == 'T' && edge.high)
-      lastTriggerRiseTime = edgeTime(edge);
+    if (edge.channel == 'T' && edge.high) {
+      const uint64_t rise = edgeTime(edge);
+      if (markIndex >= 0 && lastTriggerRiseTime && rise - lastTriggerRiseTime > (markGapSent + streamPeriodUs) / 2) {
+        lockMemory[markIndex] = streamPulse[markIndex].val;
+        markIndex = -1;
+        char fields[48];
+        snprintf(fields, sizeof fields, "mark,%u,%" PRIu64, streamRequest, rise);
+        emit("EVENT", fields);
+      }
+      lastTriggerRiseTime = rise;
+      ++streamRises;
+    }
     else if (edge.channel == 'L' && !edge.high && lastTriggerRiseTime &&
              edgeTime(edge) - lastTriggerRiseTime < streamPeriodUs)
       lastDelayUs = edgeTime(edge) - lastTriggerRiseTime;
@@ -671,7 +728,13 @@ void loop() {
         streamLeaseUntil = 0;
         runDoneAfterUs = now + FinalPulseSettleUs;
       }
-    } else if (!streamPriming && !streamStopRequestedAt && lockEnabled && lastDelayUs >= 0) {
+    } else if (!streamPriming && !streamStopRequestedAt && markIndex >= 0 &&
+               esp_timer_get_time() - markSentAt > 2ULL * StreamLoop * streamPeriodUs) {
+      // The marked pulse should have passed within one loop; restore it rather than leave it.
+      lockMemory[markIndex] = streamPulse[markIndex].val;
+      markIndex = -1;
+      emit("ERROR", "mark_lost");
+    } else if (!streamPriming && !streamStopRequestedAt && markIndex < 0 && lockEnabled && lastDelayUs >= 0) {
       // A longer period lets the delay fall; a shorter one lets it climb.
       const unsigned wanted = lastDelayUs > LockHighUs ? lockFast : lastDelayUs < LockLowUs ? lockSlow : streamExtra;
       if (wanted != streamExtra) {

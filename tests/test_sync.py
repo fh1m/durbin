@@ -89,3 +89,11 @@ def test_stereo_pairs_only_frames_of_the_same_exposure():
 
 def test_the_camera_clock_wraps_at_32_bits():
     assert unwrap32([2**32 - 10, 5, 20]) == [2**32 - 10, 2**32 + 5, 2**32 + 20]
+
+
+def test_a_frame_stranded_by_the_last_stop_is_skipped_before_the_lock():
+    s = strobes(300)
+    stale = [pts_of(s[:1])[0] - 2_000_000.0]
+    clock = FrameClock()
+    assert clock.lock_skipping(stale + pts_of(s[:200]), s, 60) == 1
+    assert FrameClock().lock_skipping(pts_of(s[:200]), s, 60) == 0

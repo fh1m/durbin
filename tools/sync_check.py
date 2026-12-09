@@ -13,6 +13,7 @@ No picture is kept or written anywhere.
 """
 import argparse
 import glob
+import json
 import subprocess
 import sys
 import time
@@ -25,6 +26,7 @@ from durbin.capture import PTS_TICKS_PER_US, Camera  # noqa: E402
 from durbin.cleanup import on_exit  # noqa: E402
 from durbin.link import Link  # noqa: E402
 from durbin.protocol import edge_of  # noqa: E402
+from durbin.stereo import StereoSync  # noqa: E402
 from durbin.sync import FrameClock, pair, unwrap32  # noqa: E402
 
 REQUEST = 61
@@ -47,6 +49,10 @@ def main():
     ap.add_argument('--exposure-us', type=int, default=1000)
     ap.add_argument('--discard', type=int, default=None,
                     help='throw away this left frame after capture: the check must name it as lost')
+    ap.add_argument('--hide-from-live', type=int, default=None,
+                    help='keep this left frame from the live pairer only: inside the first 60 it must '
+                         'fail its lock, ask the stream again and lock on the new one')
+    ap.add_argument('--save', help='write the strobe times and frame PTS (no pictures) to this JSON file')
     args = ap.parse_args()
 
     devices = {'L': args.left, 'R': args.right}
@@ -68,16 +74,29 @@ def main():
     link.poll()
     link.stream(REQUEST, args.period_us, 3200, *[int(v) for v in args.lock.split()])
 
+    # The live pairer runs beside the recording; the offline check below must agree with it.
     strobes, frames = {'L': [], 'R': []}, {'L': [], 'R': []}
+    live, live_pairs, relocks = StereoSync(), [], 0
     end = time.monotonic() + args.seconds
     while time.monotonic() < end:
         for record in link.poll():
+            if record.kind == 'ACK' and record.fields[:2] == (str(REQUEST), '0'):
+                live.start()
             edge = edge_of(record)
             if edge and edge.high and edge.channel in strobes:
                 strobes[edge.channel].append(float(edge.time_us))
+                live_pairs += live.strobe(edge.channel, edge.time_us)
         for side, camera in cameras.items():
             for sequence, pts, _ in camera.read(timeout=0.002):
                 frames[side].append((sequence, pts))
+                hidden = {args.discard, args.hide_from_live} - {None}
+                if not (side == 'L' and len(frames['L']) - 1 in hidden):
+                    live_pairs += live.frame(side, pts)
+        if live.lock_failed:
+            relocks += 1
+            live.lock_failed = False
+            link.stop()
+            link.stream(REQUEST, args.period_us, 3200, *[int(v) for v in args.lock.split()])
     link.stop()
     for _ in range(20):
         link.poll()
@@ -86,6 +105,8 @@ def main():
     for camera in cameras.values():
         camera.close()
 
+    if args.save:
+        Path(args.save).write_text(json.dumps({'strobes': strobes, 'frames': frames}))
     if args.discard is not None and args.discard < len(frames['L']):
         del frames['L'][args.discard]
     failures, placed = [], {}
@@ -96,10 +117,14 @@ def main():
         skipped = sum(b - a - 1 for a, b in zip(seqs, seqs[1:]) if b - a > 1)
         pts = [p / PTS_TICKS_PER_US for p in unwrap32([p for _, p in frames[side]])]
         clock = FrameClock()
-        if not clock.lock(pts[:LOCK_FRAMES], strobes[side]):
+        stale = clock.lock_skipping(pts, strobes[side], LOCK_FRAMES)
+        if stale is None:
             failures.append(f'{side}: no unique lock of the first {LOCK_FRAMES} frames to the strobes')
             placed[side] = []
             continue
+        if stale:
+            print(f'  {side}: {stale} frame(s) before the first strobe skipped: the last stop\'s stranded exposure')
+        pts = pts[stale:]
         result = [clock.place(p, strobes[side]) for p in pts]
         good = [r for r in result if r]
         worst = max((abs(r.residual_us) for r in good), default=float('nan'))
@@ -120,6 +145,15 @@ def main():
           f'pairs of different exposures {wrong}')
     if wrong:
         failures.append(f'{wrong} pairs joined different exposures')
+    offline = [round(lf.time_us) for lf, _ in pairs]
+    online = [round(p.time_us) for p in live_pairs]
+    print(f'  live: {len(online)} pairs, lost {live.lost}, unpaired {live.unpaired}, '
+          f'streams asked again for a lock {relocks}; the same exposures as offline: {online == offline[:len(online)]}')
+    if args.hide_from_live is not None:
+        if relocks != 1 or len(online) < len(offline) - 2 * 120:
+            failures.append(f'the live pairer did not recover from a hidden frame: {relocks} re-asks, {len(online)} pairs')
+    elif online != offline[:len(online)] or len(offline) - len(online) > 4:
+        failures.append(f'the live pairer gave {len(online)} pairs, the offline check {len(offline)}, and they differ')
     if not pairs:
         failures.append('no stereo pair')
     for failure in failures:

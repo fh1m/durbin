@@ -109,6 +109,91 @@ register values in the image), and whether the 1 276 us trigger-to-exposure dela
 sensor's or the bridge's. A camera module whose firmware we write is the end state if the
 bridge stands in the way.
 
+## The whole chain: what we own, what we could, what to change
+
+Durbin is a chain: photons, sensor, camera bridge, USB, kernel, capture, sync,
+calibration, matching, detection, distance, motion. For each link, who owns it today,
+and what owning it would give.
+
+| link | today | owned? | change, and why |
+|---|---|---|---|
+| exposure timing | our controller triggers, strobes timestamped on its clock | **yes** | keep. Measured: 0 to 1 us between left and right, every frame named |
+| sensor (AR0234) | registers reached only through the DECXIN bridge's UVC controls | no | **Pi 5 CSI.** The Pi 5 has two MIPI CSI-2 ports. An AR0234 MIPI module straight on them gives the sensor's registers, its trigger pin, raw pixels and the sensor's embedded rows. The rows carry a frame counter, so identity comes from the sensor itself. The cost is a kernel driver for the sensor (an out-of-tree AR0234 driver exists for the Pi; to verify) |
+| compression | MJPEG inside the bridge | no | MJPEG's 8x8 blocks put false edges where stereo matches. Raw over CSI removes them, and the Pi 5's hardware ISP debayers without CPU. Until then, measure the MJPEG decode cost of two 120 fps streams on the Pi; it is likely a whole core |
+| transport | USB 2, per-frame arrival jitter about half a period | partly | the camera PTS makes the jitter harmless for timing. CSI removes USB entirely |
+| inertial unit | BNO08x on I2C, its fusion closed | partly | use its raw gyro and accelerometer only (IMURAW), never its fusion. Then a raw IMU we read over SPI into our own FIFO and timestamps (bead omv) |
+| controller clock to Pi clock | not mapped | **can** | a lower-envelope fit of record arrival against controller time. That puts Durbin on the clock Mongla's topics use, to well under a millisecond; it has to be measured |
+| calibration | none stored yet | **can** | phase 2: once in air, stored on the controller, water by model, health always on |
+| matching | none yet | **can** | sparse and per detection on the CPU; dense only as a second witness |
+| detection | Hailo-8, left camera, Mongla's models | the weights, yes; the compiler (Hailo DFC), no | accept the compiler; own everything around it |
+| motion (VIO) | none yet | **can** | Basalt or OpenVINS, both open, measured on the Pi before choosing |
+
+## Design decisions
+
+1. **One process from capture to answer.** Two 720p streams at 120 Hz are about 220 MB/s
+   of decoded pixels. They never cross ROS. The process that captures, syncs, matches and
+   measures publishes only distances with their sigma, the motion, and a rate-limited
+   debug picture. This is Mongla's mailbox lesson (16.9 ms against 396 ms stale), applied
+   one step earlier.
+2. **Rates are split by job, not set by the camera.**
+   - Capture and sync: 120 Hz.
+   - VIO: grey, half resolution, 30 to 60 Hz.
+   - Detection on the Hailo: left only, at the rate its budget leaves.
+   - Matching: only where a detection is, at that detection's rate.
+
+   The Hailo measured 99 Hz alone on Mongla's model, so two cameras at 120 Hz each were
+   never possible. Nothing above asks for it.
+3. **Distance per detection, from sparse matching on the CPU.**
+   - Rectify only the box's rows.
+   - Search along the epipolar band (census or NCC).
+   - Take the median disparity; its spread is the noise.
+
+   That is a few thousand pixels, not a dense map. A dense network on the Hailo is reported
+   near 10 fps (lead) and would take the detector's time. It stays offline, as the accuracy
+   reference.
+4. **Two independent distances for every known prop.** Stereo gives one. The box height
+   against the prop's known size, through the calibrated focal length, gives the other.
+   - When they agree, the distance is trusted.
+   - When they disagree, the vehicle is told which, and why.
+
+   This is CLAUDE.md's rule that only a second, independent observation checks a number.
+5. **Every detection is also a free calibration check.** Each sighting of a prop of known
+   size tests the stereo scale: the baseline and the water model together. Over a run
+   that becomes a continuous tare without a target board. A drift beyond its bar is
+   flagged, and its cause is named: scale (water or baseline) or rotation (vertical
+   disparity).
+6. **Calibrate once; the rig, not the software, keeps it.**
+   - One machined bracket for both cameras and the IMU.
+   - Fixed focus, glued.
+   - Temperature logged.
+
+   Software corrects only what it can observe: the small relative rotation, and scale
+   against known props. Anything larger is a FAIL at bringup, not a silent re-fit.
+7. **Detection quality at range comes from resolution where it matters.** The detector
+   sees the full frame at 640. A far, small target is re-detected on a crop of the full
+   1280 x 720 picture around its last box, so it gets twice the pixels at no extra Hailo
+   time per frame. The scorer is written first: recall against distance on Mongla's
+   archive footage, with and without the crop.
+
+## What not to build
+
+- A dense stereo network on the vehicle by default.
+- Image preprocessing. It was measured in 17 configurations and never helped.
+- ROS image transport at the capture rate.
+- The BNO08x's own fusion as an input.
+- A second estimator. Durbin's motion is a measurement into `mongla_localization`.
+
+## In order
+
+1. Land live sync and the stereo pairer (this branch). Then measure on the Pi: the CPU cost
+   of decoding both MJPEG streams, and the controller-to-Pi clock fit.
+2. Phase 2 calibration with the health number, and the rigid bracket.
+3. Distance per detection, with the known-size cross-check (decisions 3 and 4) and its
+   pool bar.
+4. A CSI AR0234 pair on the bench: raw, embedded rows, sensor trigger. Compare it against
+   the DECXIN pair on matching noise and CPU before switching.
+5. VIO on the Pi (Basalt against OpenVINS, measured), then into `mongla_localization` (m0e).
+
 ## Sources
 
 - Stereolabs: [camera calibration](https://www.stereolabs.com/docs/video/camera-calibration/), [recalibration](https://support.stereolabs.com/hc/en-us/articles/360011828773-Can-I-recalibrate-my-ZED-camera-), [self-calibration issues](https://community.stereolabs.com/t/self-calibration-issues-on-zed-2i/10932)

@@ -365,7 +365,7 @@ void command() {
     portENTER_CRITICAL(&imuInterruptLock);
     const unsigned highWater = irqHighWater, missed = irqDrops;
     portEXIT_CRITICAL(&imuInterruptLock);
-    snprintf(fields, sizeof fields, "1,1.2.0,RMT+MCPWM+IMURAW+IMUT,%u,%u,%u,%u,%u,%u",
+    snprintf(fields, sizeof fields, "1,1.3.0,RMT+MCPWM+IMURAW+IMUT,%u,%u,%u,%u,%u,%u",
              siPeriodUs, rawPeriodUs, highWater, missed, imuReadErrors, imuAuxDrops);
     emit("MANIFEST", fields);
     return;
@@ -417,7 +417,7 @@ void command() {
   if (sscanf(input, "STREAM %u %u %u%n", &request, &period, &high, &parsed) == 3 &&
       input[parsed] == '\0') {
     if (!triggerReady || shotActive || !rmtTransmitCompleted(TriggerPin) || edgeDrops ||
-        (period != RunPeriodUs && period != AnchorPeriodUs) || high < 3000 || high > 5000) {
+        period < 8200 || period > 35000 || period - high > 32767 || high < 3000 || high > 5000) {
       emit("ERROR", "stream_unavailable");
       return;
     }

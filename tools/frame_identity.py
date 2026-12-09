@@ -26,6 +26,7 @@ import cv2
 import serial
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from durbin.cleanup import on_exit  # noqa: E402
 from durbin.identity import disagreements, nearest_in_time, steps, two_levels  # noqa: E402
 from durbin.protocol import edge_of, lost_messages, parse_line  # noqa: E402
 from durbin.timing import exposures, trigger_rises  # noqa: E402
@@ -93,6 +94,7 @@ def main():
         rate = subprocess.run(['v4l2-ctl', '-d', device, '-P'], capture_output=True, text=True).stdout
         if '120.000' not in rate:
             sys.exit(f'FAIL: {device} is not in its 120 fps mode: {" ".join(rate.split())}')
+    on_exit([], cameras.values())
     for reader in readers.values():
         reader.start()
     time.sleep(1.0)

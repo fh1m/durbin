@@ -16,6 +16,7 @@ import time
 import serial
 
 sys.path.insert(0, __file__.rsplit('/', 2)[0])
+from durbin.cleanup import on_exit  # noqa: E402
 from durbin.protocol import edge_of, lost_messages, parse_line  # noqa: E402
 from durbin.timing import exposures, stereo_skew, trigger_rises, trigger_to_exposure  # noqa: E402
 
@@ -31,7 +32,7 @@ def main():
     ap.add_argument('--port', default='')
     ap.add_argument('--left', required=True)
     ap.add_argument('--right', required=True)
-    ap.add_argument('--period-us', type=int, default=33333, choices=(8328, 33333))
+    ap.add_argument('--period-us', type=int, default=33333)
     ap.add_argument('--seconds', type=float, default=5.0)
     ap.add_argument('--exposure-us', type=int, default=600)
     ap.add_argument('--size', default='1280x720')
@@ -49,6 +50,7 @@ def main():
     streams = {side: subprocess.Popen(['v4l2-ctl', '-d', device, '--stream-mmap', '--stream-count=1000000'],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                for side, device in cameras.items()}
+    on_exit(streams.values(), cameras.values())
     time.sleep(1.0)
     for device in cameras.values():
         # The exact exposure word only takes effect on a running stream.

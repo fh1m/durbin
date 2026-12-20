@@ -44,7 +44,9 @@ no frame. Still to build: the ROS node in Mongla that publishes the rig (bead m0
    1.5 periods, 4 ms from one period and from two, so no lost frame can look like it. It
    restarts both sensors' frame counters, as any trigger off the sensor's frame time does (the
    AR0234's own timing), and nothing else: the counter check counts from it. The trigger
-   period must stay within about 0.1 ms of the frame time the UVC rate sets.
+   period must stay within about 0.1 ms of the frame time the UVC rate sets: the check asks
+   the rate from the period and refuses a sensor whose frame time (0x300A x 0x300C) is more
+   than 50 us off it, and the Mongla node must do the same (`bridge.frame_time_matches`).
 4. **Trigger mode is set and checked by the capture**, never assumed: `backlight_compensation=2`,
    manual exposure, the exposure word written after the stream starts. A camera that
    free-runs shows as strobes at its own 8.33 ms with the trigger elsewhere: refused.

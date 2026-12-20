@@ -124,6 +124,17 @@ def test_a_count_past_every_strobe_admits_no_delay():
     assert low >= high
 
 
+def test_the_trigger_must_come_at_the_sensors_own_frame_time():
+    # The sensor counts only while each trigger comes within about 0.1 ms of its frame time
+    # (findings.md): 120 fps (line length 612) counts at 8 328 us, and 680 written by hand at
+    # 9 253 us; 10 ms against 120 fps restarted the count every frame.
+    assert bridge.frame_time_matches(757, 612, 8328)
+    assert bridge.frame_time_matches(757, 680, 9253)
+    assert not bridge.frame_time_matches(757, 612, 10000)
+    assert not bridge.frame_time_matches(757, 816, 10000)     # 90 fps is 11.1 ms
+    assert not bridge.frame_time_matches(757, 680, 8328)
+
+
 def test_trigger_mode_is_read_from_the_sensor_itself():
     assert bridge.triggered(0x2958)          # measured with backlight_compensation=2
     assert not bridge.triggered(0x205C)      # measured free-running

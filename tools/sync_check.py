@@ -28,7 +28,8 @@ from pathlib import Path
 import serial
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from durbin.bridge import FRAME_COUNT, RESET_REGISTER, Sensor, count_delays, mismatched, triggered  # noqa: E402
+from durbin.bridge import (FRAME_COUNT, FRAME_LENGTH, LINE_LENGTH, RESET_REGISTER, Sensor, count_delays,  # noqa: E402
+                          frame_time_matches, frame_time_us, mismatched, triggered)
 from durbin.capture import PTS_TICKS_PER_US, Camera  # noqa: E402
 from durbin.cleanup import on_exit  # noqa: E402
 from durbin.clock import ClockMap  # noqa: E402
@@ -99,16 +100,18 @@ def main():
                     help=f'seconds between counter reads (default {COUNT_EVERY_S})')
     ap.add_argument('--save', help='write the strobe times, frame PTS (no pictures), sensor counter reads, clock minima and inertial lines to this JSON file')
     args = ap.parse_args()
+    # The bridge sets each sensor's frame time from the UVC rate, and it must be the trigger's.
+    fps = str(round(1e6 / args.period_us))
 
     devices = {'L': args.left, 'R': args.right}
     for device in devices.values():
-        control(device, '--set-fmt-video=width=1280,height=720,pixelformat=MJPG', '-p', '120')
+        control(device, '--set-fmt-video=width=1280,height=720,pixelformat=MJPG', '-p', fps)
         control(device, '-c', 'auto_exposure=1', '-c', 'backlight_compensation=2')
     on_exit([], devices.values())
 
     def bring_up(device):
         # Everything a camera needs to be in trigger mode, so one that comes back off the bus has it all.
-        control(device, '--set-fmt-video=width=1280,height=720,pixelformat=MJPG', '-p', '120')
+        control(device, '--set-fmt-video=width=1280,height=720,pixelformat=MJPG', '-p', fps)
         control(device, '-c', 'auto_exposure=1', '-c', 'backlight_compensation=2')
         camera = Camera(device, buffers=16)
         camera.start()
@@ -121,6 +124,7 @@ def main():
     time.sleep(0.2)
     differ = mismatched(sensors['L'], sensors['R'])
     modes = {side: sensors[side].read(RESET_REGISTER) for side in sensors}
+    frame_times = {side: (sensors[side].read(FRAME_LENGTH), sensors[side].read(LINE_LENGTH)) for side in sensors}
 
     port = next(iter(glob.glob('/dev/serial/by-id/usb-Espressif*')), None)
     if port is None:
@@ -357,9 +361,15 @@ def main():
             failures.append(f'{side}: no single delay from strobe to count explains every sensor read: an exposure was missed or added')
     if len(delays) == 2 and max(d[1] for d in delays.values()) >= min(d[2] for d in delays.values()):
         failures.append('the two sensors count their exposures at different delays from the strobe')
+    for side, (lines, length) in frame_times.items():
+        if not frame_time_matches(lines, length, args.period_us):
+            failures.append(f'{side}: the sensor\'s frame time is {frame_time_us(lines, length):.0f} us, not the trigger\'s '
+                            f'{args.period_us} us: its count restarts at every trigger off it')
     for side, value in modes.items():
         if not triggered(value):
             failures.append(f'{side}: the sensor is not waiting for its trigger (0x301A = {value:#06x})')
+    print('  sensors: frame time ' + ', '.join(f'{s} {frame_time_us(*ft):.0f} us' for s, ft in frame_times.items())
+          + f' against a trigger of {args.period_us} us')
     print(f'  sensors: 0x301A {", ".join(f"{s} {v:#06x}" for s, v in modes.items())}, '
           f'{"both in trigger mode" if all(map(triggered, modes.values())) else "NOT in trigger mode"}')
     for sensor in sensors.values():
